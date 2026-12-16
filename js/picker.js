@@ -1,4 +1,5 @@
 import {
+  ORIGINS,
   TRAIT_MAP,
   TROOP_MAP,
   RULERS,
@@ -148,6 +149,51 @@ export function renderPickerContent() {
         </button>
       `).join("")}
     `;
+  } else if (mode === "rec_emblem") {
+    const originIds = new Set(ORIGINS.map(o => o.id));
+    const chips = [
+      { id: "all", label: "Todos (12)" },
+      { id: "origin", label: "Origens (6)" },
+      { id: "class", label: "Classes (6)" }
+    ];
+    pickerChips.innerHTML = chips.map(ch => `<button class="chip${state.pickerFilter === ch.id ? " active" : ""}" data-pf="${ch.id}">${ch.label}</button>`).join("");
+
+    const emblemCounts = {};
+    (state.recommender.emblemTraits || []).forEach(tid => {
+      emblemCounts[tid] = (emblemCounts[tid] || 0) + 1;
+    });
+
+    const items = EQUIPMENT.filter(eq => {
+      if (eq.tier !== 2 || !eq.traitGrant || !TRAIT_MAP[eq.traitGrant]) return false;
+      const isOrigin = originIds.has(eq.traitGrant);
+      if (state.pickerFilter === "origin" && !isOrigin) return false;
+      if (state.pickerFilter === "class" && isOrigin) return false;
+      const trait = TRAIT_MAP[eq.traitGrant];
+      const kindLabel = isOrigin ? "origem" : "classe";
+      if (q && !`${eq.name} ${trait.name} ${kindLabel} ${eq.desc}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    pickerList.innerHTML = items.length
+      ? items.map(eq => {
+          const trait = TRAIT_MAP[eq.traitGrant];
+          const isOrigin = originIds.has(eq.traitGrant);
+          const cnt = emblemCounts[eq.traitGrant] || 0;
+          return `
+            <button type="button" class="picker-item${cnt ? " selected" : ""}" data-pick-val="${eq.traitGrant}">
+              <div class="pi-ico">${eq.icon}</div>
+              <div class="pi-main">
+                <div class="pi-name">
+                  ${eq.name}
+                  <span class="style-tag" style="color:${trait.color};">${isOrigin ? "Origem" : "Classe"}</span>
+                  ${cnt ? `<span class="pill-new">×${cnt}</span>` : ""}
+                </div>
+                <div class="pi-desc">${trait.icon} +1 ${trait.name} — ${eq.desc}</div>
+              </div>
+            </button>
+          `;
+        }).join("")
+      : `<div style="text-align:center;padding:18px;color:var(--text-muted);font-size:12px;">Nenhum emblema encontrado.</div>`;
   }
 
   pickerChips.querySelectorAll(".chip").forEach(b => {
