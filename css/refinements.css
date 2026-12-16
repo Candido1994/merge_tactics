@@ -1,0 +1,137 @@
+/* =========================================================
+   REFINAMENTOS VISUAIS
+   Camada final: só ajusta aparência, sem mudar estrutura.
+========================================================= */
+html { color-scheme: dark; }
+
+body {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+::selection { background: var(--gold-soft); color: var(--text-primary); }
+
+.section-title, .modal-title, .brand-title { text-wrap: balance; }
+
+/* Cabeçalho: filete dourado e sombra para separar do conteúdo */
+.app-header {
+  border-bottom-color: transparent;
+  box-shadow: 0 1px 0 rgba(245, 184, 46, 0.28), 0 10px 24px rgba(0, 0, 0, 0.35);
+}
+
+.brand-icon {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 2px 10px rgba(245, 184, 46, 0.4);
+}
+
+/* Tabuleiro: halo azul atrás dos hexágonos para dar foco à área principal */
+.board-card {
+  background:
+    radial-gradient(90% 70% at 50% 0%, rgba(59, 130, 246, 0.14) 0%, rgba(59, 130, 246, 0) 70%),
+    linear-gradient(180deg, #131c36 0%, #0e1529 100%);
+  box-shadow: var(--shadow-card);
+}
+
+.catalog-card, .rec-card, .trait-wiki-card { box-shadow: var(--shadow-card); }
+
+.rec-result-card { box-shadow: var(--shadow-card); }
+
+/* Cartas de tropa */
+.troop-card {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  transition: transform 0.15s var(--ease-out), border-color 0.15s, box-shadow 0.15s;
+}
+
+/* Chips, pílulas e botões: alvo de toque maior e estado ativo mais claro */
+.chip { min-height: 28px; }
+
+.chip.active {
+  box-shadow: 0 0 0 3px var(--gold-soft);
+}
+
+.syn-pill { min-height: 26px; }
+
+.mini-btn { min-height: 26px; }
+
+.btn { min-height: 34px; }
+
+.btn:active, .mini-btn:active, .chip:active, .syn-pill:active, .star-btn:active {
+  transform: scale(0.96);
+}
+
+.btn-gold, .btn-primary {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 4px 14px rgba(245, 184, 46, 0.22);
+}
+
+/* Hover só em dispositivos com mouse (evita "hover preso" no toque) */
+@media (hover: hover) {
+  .troop-card:hover {
+    border-color: var(--border-strong);
+    transform: translateY(-1px);
+    box-shadow: var(--shadow-lift);
+  }
+  .chip:hover, .syn-pill:hover, .btn:hover, .mini-btn:hover, .star-btn:hover {
+    filter: brightness(1.14);
+  }
+  .mx-cell:hover { border-color: var(--border-strong); }
+}
+
+/* Navegação inferior */
+.nav-btn.active { text-shadow: 0 0 12px var(--gold-glow); }
+.nav-btn.active .nav-ico { transform: translateY(-1px) scale(1.1); }
+
+@media (max-width: 1023px) {
+  .bottom-nav {
+    background: rgba(9, 14, 29, 0.92);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    box-shadow: 0 -1px 0 var(--border), 0 -10px 24px rgba(0, 0, 0, 0.35);
+  }
+}
+
+/* Troca de aba: entrada curta, resposta direta ao toque */
+.tab-panel.active { animation: tabIn 0.2s var(--ease-out); }
+
+@keyframes tabIn {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Janela modal: alça de arraste no celular, vidro no fundo */
+.modal-backdrop { backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+
+.modal-sheet {
+  background: linear-gradient(180deg, #17223f 0%, #111a32 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 20px 50px rgba(0, 0, 0, 0.75);
+}
+
+.modal-sheet::before {
+  content: "";
+  flex-shrink: 0;
+  align-self: center;
+  width: 38px;
+  height: 4px;
+  margin: -4px 0 2px;
+  border-radius: 4px;
+  background: var(--border-strong);
+}
+
+@media (min-width: 768px) {
+  .modal-sheet::before { display: none; }
+}
+
+/* Aviso (toast) */
+.toast {
+  background: rgba(30, 41, 59, 0.96);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border-radius: 14px;
+}
+
+.toast-action { min-height: 26px; }
+
+/* Barras de rolagem discretas */
+.app-main, .modal-sheet {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+}

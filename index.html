@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1020" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>MergeTactics.gg — App Temporada 12</title>
+  <link rel="stylesheet" href="./css/base.css" />
+  <link rel="stylesheet" href="./css/layout.css" />
+  <link rel="stylesheet" href="./css/components.css" />
+  <link rel="stylesheet" href="./css/tabs/builder.css" />
+  <link rel="stylesheet" href="./css/tabs/matrix.css" />
+  <link rel="stylesheet" href="./css/tabs/recommender.css" />
+  <link rel="stylesheet" href="./css/refinements.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- HEADER -->
+    <header class="app-header">
+      <div class="brand">
+        <div class="brand-icon">⚔️</div>
+        <div class="brand-text">
+          <div class="brand-title">MergeTactics<span>.gg</span></div>
+          <div class="brand-sub">
+            <span class="pill-s12">TEMP. 12</span>
+            <span>Builder & Otimizador</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <div class="unit-counter" title="Tropas posicionadas no tabuleiro">
+          <span>🛡️</span> <strong id="unitCountLabel">0</strong><span id="teamCapLabel">/6</span>
+        </div>
+        <button class="icon-btn" id="btnUndo" title="Desfazer última ação" disabled>↶</button>
+      </div>
+    </header>
+
+    <!-- MAIN CONTENT -->
+    <main class="app-main" id="appMain">
+      <!-- TAB 1: TEAM BUILDER -->
+      <section class="tab-panel active" id="tab-builder">
+        <div class="builder-layout">
+          <div class="builder-left">
+            <!-- Match Setup Bar: Ruler + Modifier -->
+            <div class="match-setup-bar">
+              <button type="button" class="setup-pill" id="btnPickRuler">
+                <div class="sp-ico" id="rulerPillIco">👑</div>
+                <div class="sp-text">
+                  <span class="sp-kicker">Líder (Ruler)</span>
+                  <span class="sp-val" id="rulerPillName">Selecionar...</span>
+                  <span class="sp-bonus" id="rulerPillBonus">Toque para escolher</span>
+                </div>
+              </button>
+
+              <button type="button" class="setup-pill" id="btnPickModifier">
+                <div class="sp-ico" id="modPillIco">🎲</div>
+                <div class="sp-text">
+                  <span class="sp-kicker">Modificador S12</span>
+                  <span class="sp-val" id="modPillName">Nenhum</span>
+                  <span class="sp-bonus" id="modPillLeague">20 disponíveis</span>
+                </div>
+              </button>
+            </div>
+
+            <!-- Synergies Strip -->
+            <div class="synergies-strip" id="synergiesStrip"></div>
+
+            <!-- Hexagonal SVG Board -->
+            <div class="board-card">
+              <div class="board-meta-row">
+                <div class="board-hint" id="boardHint">Arraste tropas ou toque para mover/trocar</div>
+                <div class="board-quick-btns">
+                  <button class="mini-btn" id="btnCopyBuild" title="Copiar texto da build">📋 Copiar</button>
+                  <button class="mini-btn danger" id="btnClearBoard" title="Limpar tabuleiro">🗑️ Limpar</button>
+                </div>
+              </div>
+
+              <div class="svg-board-wrap">
+                <svg id="hexBoardSvg" viewBox="0 0 380 236" xmlns="http://www.w3.org/2000/svg" aria-label="Tabuleiro Hexagonal 4 por 5"></svg>
+              </div>
+
+              <div class="drag-trash-zone" id="dragTrashZone">
+                🗑️ Solte aqui (ou fora do tabuleiro) para remover
+              </div>
+            </div>
+
+            <!-- Contextual Bar for Selected Board Unit (Stars + Equipment + Remove) -->
+            <div class="selected-bar" id="selectedUnitBar">
+              <div class="sel-top-row">
+                <div class="sel-info">
+                  <div class="sel-name" id="selUnitName">Tropa</div>
+                  <div class="sel-traits" id="selUnitTraits">Origem • Classe</div>
+                </div>
+                <div class="sel-controls">
+                  <button class="star-btn" data-star="1">1★</button>
+                  <button class="star-btn" data-star="2">2★</button>
+                  <button class="star-btn" data-star="3">3★</button>
+                  <button class="star-btn" data-star="4">4★</button>
+                  <button class="icon-btn" id="btnRemoveSelected" title="Remover tropa" style="width:28px;height:28px;color:#fca5a5;">🗑️</button>
+                </div>
+              </div>
+              <div class="sel-equip-row">
+                <button type="button" class="equip-slot-btn" id="btnUnitEquip">
+                  <span id="selEquipIcon">🎒</span>
+                  <span id="selEquipLabel">Equipar item ou Emblema de Atributo...</span>
+                </button>
+                <button type="button" class="mini-btn danger" id="btnUnequipSelected" style="display:none;">✕ Tirar</button>
+              </div>
+            </div>
+
+            <!-- Placement Mode Banner -->
+            <div class="mode-banner" id="modeBanner">
+              <span id="modeBannerText">Modo de posicionamento</span>
+              <button id="btnCancelMode">Cancelar</button>
+            </div>
+          </div>
+
+          <div class="builder-right">
+            <!-- Troop Catalog -->
+            <div class="catalog-card">
+              <div class="catalog-top">
+                <input type="search" class="search-input" id="catalogSearch" placeholder="Buscar tropa, origem ou classe..." />
+              </div>
+              <div class="filter-chips" id="catalogFilters"></div>
+              <div class="catalog-grid" id="catalogGrid"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="footer-disclaimer">
+          Conteúdo de fã não oficial para testes. Não afiliado, endossado ou patrocinado pela Supercell.
+        </div>
+      </section>
+
+      <!-- TAB 2: MATRIZ S12 & ATRIBUTOS -->
+      <section class="tab-panel" id="tab-matrix">
+        <div class="section-header">
+          <div class="section-title">Matriz Oficial — Temporada 12</div>
+          <span class="pill-s12">2 ATRIBUTOS / TROPA</span>
+        </div>
+        <div class="section-sub">Toque em qualquer tropa da grade 6×6 para adicionar ao tabuleiro. Bordas douradas são desbloqueadas via Missão de Líder.</div>
+
+        <div class="matrix-layout">
+          <div class="matrix-left">
+            <div class="matrix-wrap">
+              <div class="matrix-grid" id="matrixGrid"></div>
+            </div>
+          </div>
+          <div class="matrix-right">
+            <div class="section-header" style="margin-top:12px;">
+              <div class="section-title">Todos os 12 Atributos (S12)</div>
+              <span class="pill-new">REWORK S12</span>
+            </div>
+            <div class="trait-wiki-grid" id="traitWikiGrid"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: RECOMENDADOR DE COMBINAÇÕES -->
+      <section class="tab-panel" id="tab-recommender">
+        <div class="section-header rec-tab-header">
+          <div class="section-title">Recomendador de Comps</div>
+          <div class="rec-header-right">
+            <span class="pill-new">OTIMIZADOR S12</span>
+            <button type="button" class="mini-btn rec-compact-enter-btn" id="btnRecEnterCompact" title="Modo compacto para janela flutuante">⤢ Compacto</button>
+          </div>
+        </div>
+        <div class="section-sub rec-tab-sub">Marque os heróis que você já tem, escolha os atributos desejados e toque em <strong>Buscar</strong> para encontrar as combinações de maior score.</div>
+
+        <div class="rec-layout">
+          <div class="rec-controls-col">
+            <!-- Barra fixa de busca + faixa Próximo herói -->
+            <div class="rec-sticky-dock" id="recStickyDock">
+              <!-- Barra fina 1 linha do modo compacto -->
+              <div class="rec-compact-bar">
+                <span class="rec-compact-info" id="recCompactInfo">Time 6 • Score — • 0/6</span>
+                <div class="rec-compact-sizes" id="recCompactSizeBar" role="group" aria-label="Tamanho do time">
+                  <button type="button" class="rec-csz-btn" data-rec-size="5">5</button>
+                  <button type="button" class="rec-csz-btn active" data-rec-size="6">6</button>
+                  <button type="button" class="rec-csz-btn" data-rec-size="7">7</button>
+                  <button type="button" class="rec-csz-btn" data-rec-size="8">8</button>
+                </div>
+                <div class="rec-compact-actions">
+                  <button type="button" class="mini-btn rec-sugg-undo" id="btnRecCompactSearch" style="display:none;" title="Atualizar resultados">🔍</button>
+                  <button type="button" class="mini-btn rec-sugg-undo" id="btnRecCompactUndo" style="display:none;" title="Desfazer último herói">↩ Desfazer</button>
+                  <button type="button" class="mini-btn rec-compact-exit-btn" id="btnRecExitCompact" title="Voltar ao modo normal">⤡ Normal</button>
+                </div>
+              </div>
+
+              <div class="rec-sticky-bar" id="recStickyBar">
+                <div class="rec-sticky-summary">
+                  <span class="rec-sticky-title" id="recFilterSummaryTitle">Time 6 • Sem filtros</span>
+                  <span class="rec-sticky-meta" id="recFilterSummaryMeta">Modo obrigatório • Todos os 29 heróis</span>
+                </div>
+                <div class="rec-sticky-actions">
+                  <button type="button" class="btn btn-danger" id="btnRecCancel" style="display:none;padding:7px 9px;">Cancelar</button>
+                  <button type="button" class="btn btn-gold" id="btnRecSearch" style="padding:7px 12px;">🔍 Buscar</button>
+                </div>
+              </div>
+              <div class="rec-suggest-strip" id="recSuggestStrip" aria-live="polite" style="display:none;"></div>
+            </div>
+
+            <!-- Linha compacta: Contexto rápido (Líder, Dummy, Emblemas) -->
+            <div class="rec-compact-ctx-strip" id="recCompactCtxStrip" aria-label="Contexto rápido da partida"></div>
+
+            <!-- Linha compacta: Meus heróis marcados -->
+            <div class="rec-compact-owned" id="recCompactOwned" aria-label="Meus heróis marcados"></div>
+
+            <!-- Botões acordeão do modo compacto -->
+            <div class="rec-compact-acc-bar">
+              <button type="button" class="mini-btn rec-acc-btn" id="btnRecAccHeroes" aria-expanded="false">＋ Heróis</button>
+              <button type="button" class="mini-btn rec-acc-btn" id="btnRecAccContext" aria-expanded="false">👑 Líder/Dummy</button>
+              <button type="button" class="mini-btn rec-acc-btn" id="btnRecAccComps" aria-expanded="false">Ver comps</button>
+            </div>
+
+            <!-- Alerta de conflito / validação -->
+            <div class="rec-alert" id="recValidationAlert" role="alert"></div>
+
+            <!-- Alerta de tropa(s) atrapalhando o melhor score -->
+            <div class="rec-blocker-banner" id="recBlockerBanner" role="status" aria-live="polite"></div>
+
+            <!-- Contexto da Partida: Líder, Modificador, Emblemas e Boneco (Dummy) -->
+            <div class="rec-context-card">
+              <div class="rec-block-head">
+                <span class="rec-block-title">👑 Contexto da Partida</span>
+                <button type="button" class="mini-btn" id="btnRecSyncBuilder" title="Sincronizar Líder, Modificador e Emblemas do Builder">🔄 Sinc. Builder</button>
+              </div>
+
+              <div class="rec-ctx-grid">
+                <button type="button" class="rec-ctx-btn" id="btnRecPickRuler">
+                  <div class="rec-ctx-ico" id="recRulerIco">👑</div>
+                  <div class="rec-ctx-info">
+                    <span class="rec-ctx-lbl">Líder Ativo</span>
+                    <span class="rec-ctx-val" id="recRulerName">Rei Bárbaro</span>
+                    <span class="rec-ctx-sub" id="recRulerBonus">+1 Clã</span>
+                  </div>
+                </button>
+
+                <button type="button" class="rec-ctx-btn" id="btnRecPickModifier">
+                  <div class="rec-ctx-ico" id="recModIco">🎲</div>
+                  <div class="rec-ctx-info">
+                    <span class="rec-ctx-lbl">Modificador</span>
+                    <span class="rec-ctx-val" id="recModName">Nenhum</span>
+                    <span class="rec-ctx-sub" id="recModSub">Toque para definir</span>
+                  </div>
+                </button>
+              </div>
+
+              <!-- Emblemas extras no Otimizador -->
+              <div class="rec-emblems-bar" id="recEmblemsBar"></div>
+
+              <!-- Boneco de Atributo (Dummy de Missão / Modificador) -->
+              <div class="rec-dummy-box" id="recDummyBox">
+                <div class="rec-dummy-head">
+                  <span class="rec-dummy-title">🪆 Boneco Extra (Dummy) <span class="pill-s12" style="font-size:8.5px;">0 VAGAS</span></span>
+                  <button type="button" class="mini-btn" id="btnRecToggleDummy">Ativar</button>
+                </div>
+                <div class="rec-dummy-selectors" id="recDummySelectors" style="display:none;">
+                  <select class="rec-select" id="selRecDummyOrigin" aria-label="Origem do Boneco"></select>
+                  <select class="rec-select" id="selRecDummyClass" aria-label="Classe do Boneco"></select>
+                </div>
+                <div id="recDummyHint" style="font-size:9.5px;color:var(--text-secondary);">
+                  Não ocupa vaga no time e soma +1 Origem e +1 Classe (Missão / Boneco de Atributo).
+                </div>
+              </div>
+            </div>
+
+            <!-- 1. Tamanho do time -->
+            <div class="rec-card" id="recSizeCard">
+              <div class="rec-block-head">
+                <span class="rec-block-title">1. Tamanho do time</span>
+                <span class="style-tag" id="recSizeBadge">6 heróis em campo</span>
+              </div>
+              <div id="recSizeAutoNote" class="rec-size-auto-note" style="display:none;"></div>
+              <div class="subtab-bar" id="recSizeBar" style="margin-bottom:0;">
+                <button type="button" class="subtab-btn" data-rec-size="5">5 heróis</button>
+                <button type="button" class="subtab-btn active" data-rec-size="6">6 heróis</button>
+                <button type="button" class="subtab-btn" data-rec-size="7">7 heróis</button>
+                <button type="button" class="subtab-btn" data-rec-size="8">8 heróis</button>
+              </div>
+            </div>
+
+            <!-- 2. Meus heróis -->
+            <div class="rec-card" id="recHeroCard">
+              <div class="rec-block-head">
+                <span class="rec-block-title">2. Meus heróis <span class="pill-s12" id="recOwnedCount">0 marcados</span></span>
+                <button type="button" class="mini-btn danger" id="btnRecClearHeroes">Limpar</button>
+              </div>
+
+              <div class="rec-seg-2" id="recModeBar">
+                <button type="button" class="rec-seg-btn active" data-rec-mode="include">Incluir obrigatoriamente</button>
+                <button type="button" class="rec-seg-btn" data-rec-mode="pool">Usar só os que tenho</button>
+              </div>
+
+              <div class="matrix-wrap" style="margin-bottom:0;">
+                <div class="matrix-grid" id="recHeroGrid"></div>
+              </div>
+            </div>
+
+            <!-- 3. Atributos desejados -->
+            <div class="rec-card" id="recTraitsCard">
+              <div class="rec-block-head">
+                <span class="rec-block-title">3. Atributos desejados <span class="pill-s12" id="recTraitCount">0</span></span>
+                <button type="button" class="mini-btn danger" id="btnRecClearTraits">Limpar</button>
+              </div>
+
+              <div class="rec-trait-opts">
+                <div class="rec-seg-2" id="recTraitMinBar">
+                  <button type="button" class="rec-seg-btn active" data-rec-min="2">Ativo (2+)</button>
+                  <button type="button" class="rec-seg-btn" data-rec-min="4">Nível 4 (4+)</button>
+                </div>
+                <div class="rec-seg-2" id="recTraitLogicBar">
+                  <button type="button" class="rec-seg-btn active" data-rec-logic="AND">AND (todos)</button>
+                  <button type="button" class="rec-seg-btn" data-rec-logic="OR">OR (qualquer)</button>
+                </div>
+              </div>
+
+              <div class="rec-chips-wrap" id="recTraitChips"></div>
+            </div>
+          </div>
+
+          <div class="rec-results-col">
+            <!-- Aviso de resultados desatualizados -->
+            <div class="rec-stale-banner" id="recStaleBanner">
+              <span>⚠️ Filtros alterados. Resultados abaixo estão desatualizados.</span>
+              <button type="button" class="mini-btn" id="btnRecRefreshInline" style="border-color:var(--gold);color:var(--gold);">Buscar</button>
+            </div>
+
+            <!-- Estado calculando -->
+            <div class="rec-loading-box" id="recLoadingBox">
+              <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+                <div class="rec-spinner"></div>
+                <div>
+                  <div style="font-size:12.5px;font-weight:800;">Calculando melhores combinações…</div>
+                  <div style="font-size:10.5px;color:var(--text-secondary);">Executando em segundo plano (Web Worker)</div>
+                </div>
+              </div>
+              <button type="button" class="btn btn-danger" id="btnRecCancelBox" style="padding:6px 10px;">Cancelar</button>
+            </div>
+
+            <!-- Resumo no topo dos resultados -->
+            <div class="rec-summary-bar" id="recSummaryBar" style="display:none;"></div>
+
+            <!-- Lista de resultados + paginação -->
+            <div class="comp-list" id="recResultsList"></div>
+            <div id="recLoadMoreWrap" style="margin-top:10px;display:none;">
+              <button type="button" class="btn" id="btnRecLoadMore" style="width:100%;">Ver mais (+20)</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- BOTTOM NAVIGATION (3 TABS) -->
+    <nav class="bottom-nav" aria-label="Navegação principal">
+      <button class="nav-btn active" data-tab="builder" aria-current="page">
+        <span class="nav-ico">⬡</span>
+        <span class="nav-lbl">Builder</span>
+      </button>
+      <button class="nav-btn" data-tab="matrix" aria-current="false">
+        <span class="nav-ico">▦</span>
+        <span class="nav-lbl">Matriz</span>
+      </button>
+      <button class="nav-btn" data-tab="recommender" aria-current="false">
+        <span class="nav-ico">🎯</span>
+        <span class="nav-lbl">Recom.</span>
+      </button>
+    </nav>
+
+    <!-- Botão flutuante de navegação (visível apenas no modo compacto da aba Recom.) -->
+    <button type="button" class="rec-compact-nav-fab" id="btnRecCompactNav" title="Abrir navegação" aria-label="Abrir navegação" aria-expanded="false">☰</button>
+  </div>
+
+  <!-- FLOATING DRAG GHOST -->
+  <div id="dragGhost">
+    <div class="dg-ico" id="dragGhostIco">⚔️</div>
+    <div class="dg-name" id="dragGhostName">Tropa</div>
+  </div>
+
+  <!-- UNIVERSAL PICKER MODAL (RULER / MODIFIER / EQUIPMENT) -->
+  <div class="modal-backdrop" id="pickerModal" role="dialog" aria-modal="true">
+    <div class="modal-sheet">
+      <div class="modal-title">
+        <span id="pickerTitle">Selecionar</span>
+        <button class="icon-btn" id="btnClosePicker" style="width:28px;height:28px;">✕</button>
+      </div>
+      <input type="search" class="search-input" id="pickerSearch" placeholder="Filtrar..." />
+      <div class="filter-chips" id="pickerChips" style="margin-bottom:0;"></div>
+      <div class="picker-list" id="pickerList"></div>
+    </div>
+  </div>
+
+  <!-- TOAST -->
+  <div class="toast-wrap">
+    <div class="toast" id="toastEl">
+      <span id="toastText"></span>
+      <button class="toast-action" id="toastActionBtn" style="display:none;"></button>
+    </div>
+  </div>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>
