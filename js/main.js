@@ -1,11 +1,12 @@
 import {
   state,
+  isCompactViewport,
   loadStorage,
   saveBoardStorage,
   loadRecommenderStorage,
   updateUndoBtn
 } from "./state.js";
-import { showToast } from "./utils.js";
+import { showToast, debounce } from "./utils.js";
 import { initPicker, closePicker } from "./picker.js";
 import {
   initBuilder,
@@ -29,11 +30,19 @@ import {
   runRecommenderSearch,
   toggleRecommenderCompactNav,
   syncRecommenderCompactShell,
+  setRecommenderCompact,
+  handleViewportResize,
+  pushRecommenderHistory,
+  undoRecommender,
   renderRecommender,
   initRecommenderEvents
 } from "./tabs/recommender.js";
 
 export function undo() {
+  if (state.activeTab === "recommender") {
+    undoRecommender();
+    return;
+  }
   if (!state.history.length) return;
   const snap = state.history.pop();
   state.board = snap.board;
@@ -49,6 +58,8 @@ export function undo() {
 
 export function switchTab(tabName) {
   state.activeTab = tabName;
+  const shell = document.querySelector(".app-shell");
+  if (shell) shell.dataset.activeTab = tabName;
   document.querySelectorAll(".tab-panel").forEach(p => {
     p.classList.toggle("active", p.id === `tab-${tabName}`);
   });
@@ -59,10 +70,11 @@ export function switchTab(tabName) {
   });
   document.getElementById("appMain").scrollTop = 0;
   toggleRecommenderCompactNav(false);
-  if (tabName === "recommender" && !state.recommender.compactManual) {
-    state.recommender.compact = window.matchMedia("(max-height: 560px)").matches;
+  if (tabName === "recommender" && state.recommender.compactOverride === null) {
+    state.recommender.compact = isCompactViewport();
   }
   syncRecommenderCompactShell();
+  updateUndoBtn();
   if (tabName === "matrix") renderMatrix();
   if (tabName === "recommender") {
     renderRecommender();
@@ -83,7 +95,7 @@ export function renderAll() {
 }
 
 // Dependency injection across modules
-initPicker({ setRuler, setModifier, setUnitEquip, markRecommenderDirty });
+initPicker({ setRuler, setModifier, setUnitEquip, markRecommenderDirty, pushRecommenderHistory });
 initBuilder({ renderAll, syncBuilderContextToRecommender, undo });
 initMatrix({ autoPlaceTroop });
 initRecommender({ autoPlaceTroop, switchTab, renderAll, undo });
@@ -94,6 +106,19 @@ document.querySelectorAll(".nav-btn").forEach(btn => {
 });
 
 document.getElementById("btnUndo").addEventListener("click", undo);
+
+const btnHeaderCompact = document.getElementById("btnHeaderCompact");
+if (btnHeaderCompact) {
+  btnHeaderCompact.addEventListener("click", () => {
+    switchTab("recommender");
+    setRecommenderCompact(true, true);
+  });
+}
+
+const mqCompact = window.matchMedia("(max-height: 560px), (max-width: 340px)");
+if (mqCompact.addEventListener) mqCompact.addEventListener("change", handleViewportResize);
+else if (mqCompact.addListener) mqCompact.addListener(handleViewportResize);
+window.addEventListener("resize", debounce(handleViewportResize, 120));
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
@@ -117,3 +142,4 @@ if (state.modifierId === "trait_dummy" && !state.recommender.dummyEnabled) {
 initRecommenderEvents();
 renderCatalogFilters();
 renderAll();
+switchTab("recommender");

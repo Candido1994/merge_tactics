@@ -23,7 +23,7 @@ export const ORIGINS = [
     desc: "Ganham Velocidade de Ataque bônus. A cada poucos segundos, o aliado da Selva com menor HP fica invisível por 2s."
   },
   {
-    id: "as", name: "Ás", icon: "♠️", color: "#c084fc",
+    id: "as", name: "Ás", icon: "🃏", color: "#c084fc",
     desc: "Início do Combate: Ás ganham dano bônus e roubo de vida (10%/20%/50%). O aliado mais forte vira Capitão com bônus triplicado!"
   }
 ];
@@ -70,7 +70,7 @@ export const TROOPS = [
   { id: "cavaleiro_dourado", name: "Cavaleiro Dourado",   short: "Cav.D",  origin: "nobre",     cls: "guerreiro",   icon: "✨", color: "#eab308", mission: false, pref: "front" },
   { id: "cavaleiro",         name: "Cavaleiro",           short: "Caval",  origin: "nobre",     cls: "tanque",      icon: "🛡️", color: "#2563eb", mission: false, pref: "front" },
   { id: "mosqueteira",       name: "Mosqueteira",         short: "Mosq",   origin: "nobre",     cls: "atirador",    icon: "🔫", color: "#7c3aed", mission: false, pref: "back"  },
-  { id: "gigante_real",      name: "Gigante Real",        short: "Gig.R",  origin: "nobre",     cls: "celebridade", icon: "💣", color: "#d97706", mission: true,  pref: "back"  },
+  { id: "gigante_real",      name: "Gigante Real",        short: "Gig.R",  origin: "nobre",     cls: "celebridade", icon: "☄️", color: "#d97706", mission: true,  pref: "back"  },
   { id: "princesa",          name: "Princesa",            short: "Princ",  origin: "nobre",     cls: "detonador",   icon: "🔥", color: "#db2777", mission: false, pref: "back"  },
 
   // Row 3: Goblin
@@ -98,7 +98,7 @@ export const TROOPS = [
   { id: "megacavaleiro",     name: "Megacavaleiro",       short: "MegaK",  origin: "as",        cls: "tanque",      icon: "🦾", color: "#312e81", mission: false, pref: "front" },
   { id: "pekka",             name: "P.E.K.K.A",           short: "PEKKA",  origin: "as",        cls: "celebridade", icon: "⚔️", color: "#6d28d9", mission: false, pref: "front" },
   { id: "mini_pekka",        name: "Mini P.E.K.K.A",      short: "M.PEK",  origin: "as",        cls: "algoz",       icon: "🥞", color: "#1d4ed8", mission: false, pref: "front" },
-  { id: "executor",          name: "Executor",            short: "Exec",   origin: "as",        cls: "detonador",   icon: "🪓", color: "#581c87", mission: true,  pref: "back"  }
+  { id: "executor",          name: "Executor",            short: "Exec",   origin: "as",        cls: "detonador",   icon: "🪃", color: "#581c87", mission: true,  pref: "back"  }
 ];
 
 export const TROOP_MAP = {};
@@ -251,7 +251,7 @@ export const EQUIPMENT = [
   { id: "goblin_lute",      name: "Alaúde Goblin",           tier: 2, icon: "🪕", traitGrant: "goblin",      desc: "Concede o atributo Goblin (+1 na sinergia) para gerar Elixir e crítico." },
   { id: "undead_drum",      name: "Tambor Morto-vivo",       tier: 2, icon: "🥁", traitGrant: "mortovivo",   desc: "Concede o atributo Morto-vivo (+1 na sinergia) para escalar HP/dano." },
   { id: "forest_flute",     name: "Flauta da Selva",         tier: 2, icon: "🪈", traitGrant: "selva",       desc: "Concede o atributo Selva (+1 na sinergia) com Vel. Ataque e invisibilidade." },
-  { id: "ace_emblem",       name: "Emblema de Ás",           tier: 2, icon: "♠️", traitGrant: "as",          desc: "Concede o atributo Ás (+1 na sinergia): dano bônus, roubo de vida e chance de Capitão." },
+  { id: "ace_emblem",       name: "Emblema de Ás",           tier: 2, icon: "🃏", traitGrant: "as",          desc: "Concede o atributo Ás (+1 na sinergia): dano bônus, roubo de vida e chance de Capitão." },
   { id: "warrior_emblem",   name: "Emblema de Guerreiro",    tier: 2, icon: "⚔️", traitGrant: "guerreiro",   desc: "Concede o atributo Guerreiro (+1 na sinergia)." },
   { id: "tank_emblem",      name: "Emblema de Tanque",       tier: 2, icon: "🛡️", traitGrant: "tanque",      desc: "Concede o atributo Tanque (+1 na sinergia): escudo e imunidade a controle." },
   { id: "ranger_emblem",    name: "Emblema de Atirador",     tier: 2, icon: "🎯", traitGrant: "atirador",    desc: "Concede o atributo Atirador (+1 na sinergia): acumula Vel. Ataque até 10x." },

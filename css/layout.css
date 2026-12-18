@@ -24,8 +24,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  background: linear-gradient(180deg, rgba(26, 37, 66, 0.95), rgba(11, 16, 32, 0.92));
-  backdrop-filter: blur(10px);
+  background: linear-gradient(180deg, #1a2542 0%, #0e1529 100%);
   border-bottom: 1px solid var(--border-strong);
   z-index: 20;
 }
@@ -62,6 +61,8 @@
   letter-spacing: -0.02em;
   color: var(--text-primary);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .brand-title span { color: var(--gold); }
@@ -85,8 +86,8 @@
   background: var(--bg-surface-2);
   border: 1px solid var(--border-strong);
   border-radius: 99px;
-  padding: 4px 9px;
-  font-size: 11px;
+  padding: 5px 10px;
+  font-size: 12px;
   font-weight: 700;
   color: var(--text-primary);
   display: flex;
@@ -96,13 +97,31 @@
   transition: color 0.2s, border-color 0.2s, background 0.2s;
 }
 
+.app-shell[data-active-tab="recommender"] .unit-counter {
+  display: none;
+}
+
+.header-compact-btn {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0 9px;
+  border-color: rgba(245, 184, 46, 0.45);
+  color: #fde68a;
+  background: rgba(245, 184, 46, 0.14);
+}
+
+.app-shell[data-active-tab="builder"] .header-compact-btn,
+.app-shell[data-active-tab="matrix"] .header-compact-btn {
+  display: inline-flex;
+}
+
 .unit-counter strong { color: var(--gold); }
 
 .unit-counter.over {
   color: #fca5a5;
   border-color: var(--danger);
   background: var(--danger-soft);
-  animation: pulseOver 1.2s ease-in-out infinite;
+  animation: pulseOver 0.8s ease-in-out 3;
 }
 
 @keyframes pulseOver {
@@ -164,7 +183,7 @@
 }
 
 .nav-btn .nav-lbl {
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.01em;
   white-space: nowrap;
@@ -188,10 +207,40 @@
 
 .footer-disclaimer {
   text-align: center;
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-muted);
   padding: 12px 6px 4px;
   line-height: 1.4;
+}
+
+@media (max-width: 359px) {
+  :root {
+    --header-h: 48px;
+    --nav-h: 56px;
+  }
+
+  .app-header {
+    padding: 0 8px;
+    gap: 6px;
+  }
+
+  .brand {
+    gap: 6px;
+  }
+
+  .brand-icon {
+    width: 28px;
+    height: 28px;
+    font-size: 15px;
+  }
+
+  .brand-sub {
+    display: none;
+  }
+
+  .tab-panel {
+    padding: 8px 8px 16px;
+  }
 }
 
 @media (min-width: 768px) {

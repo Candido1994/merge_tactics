@@ -16,11 +16,11 @@
   <link rel="stylesheet" href="./css/refinements.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <div class="app-shell" data-active-tab="recommender">
     <!-- HEADER -->
     <header class="app-header">
       <div class="brand">
-        <div class="brand-icon">⚔️</div>
+        <div class="brand-icon" aria-hidden="true">⚔️</div>
         <div class="brand-text">
           <div class="brand-title">MergeTactics<span>.gg</span></div>
           <div class="brand-sub">
@@ -32,16 +32,17 @@
 
       <div class="header-actions">
         <div class="unit-counter" title="Tropas posicionadas no tabuleiro">
-          <span>🛡️</span> <strong id="unitCountLabel">0</strong><span id="teamCapLabel">/6</span>
+          <span aria-hidden="true">🛡️</span> <strong id="unitCountLabel">0</strong><span id="teamCapLabel">/6</span>
         </div>
-        <button class="icon-btn" id="btnUndo" title="Desfazer última ação" disabled>↶</button>
+        <button type="button" class="mini-btn header-compact-btn" id="btnHeaderCompact" aria-label="Abrir modo compacto" title="Modo compacto">⤢</button>
+        <button type="button" class="icon-btn" id="btnUndo" aria-label="Desfazer última ação" title="Desfazer última ação" disabled>↶</button>
       </div>
     </header>
 
     <!-- MAIN CONTENT -->
     <main class="app-main" id="appMain">
       <!-- TAB 1: TEAM BUILDER -->
-      <section class="tab-panel active" id="tab-builder">
+      <section class="tab-panel" id="tab-builder">
         <div class="builder-layout">
           <div class="builder-left">
             <!-- Match Setup Bar: Ruler + Modifier -->
@@ -99,7 +100,7 @@
                   <button class="star-btn" data-star="2">2★</button>
                   <button class="star-btn" data-star="3">3★</button>
                   <button class="star-btn" data-star="4">4★</button>
-                  <button class="icon-btn" id="btnRemoveSelected" title="Remover tropa" style="width:28px;height:28px;color:#fca5a5;">🗑️</button>
+                  <button type="button" class="icon-btn" id="btnRemoveSelected" aria-label="Remover tropa" title="Remover tropa" style="color:#fca5a5;">🗑️</button>
                 </div>
               </div>
               <div class="sel-equip-row">
@@ -122,7 +123,7 @@
             <!-- Troop Catalog -->
             <div class="catalog-card">
               <div class="catalog-top">
-                <input type="search" class="search-input" id="catalogSearch" placeholder="Buscar tropa, origem ou classe..." />
+                <input type="search" class="search-input" id="catalogSearch" placeholder="Buscar tropa, origem ou classe..." aria-label="Buscar tropa, origem ou classe" />
               </div>
               <div class="filter-chips" id="catalogFilters"></div>
               <div class="catalog-grid" id="catalogGrid"></div>
@@ -160,7 +161,8 @@
       </section>
 
       <!-- TAB 3: RECOMENDADOR DE COMBINAÇÕES -->
-      <section class="tab-panel" id="tab-recommender">
+      <section class="tab-panel active" id="tab-recommender">
+        <div id="recLiveRegion" class="sr-only" aria-live="polite" aria-atomic="true"></div>
         <div class="section-header rec-tab-header">
           <div class="section-title">Recomendador de Comps</div>
           <div class="rec-header-right">
@@ -168,7 +170,7 @@
             <button type="button" class="mini-btn rec-compact-enter-btn" id="btnRecEnterCompact" title="Modo compacto para janela flutuante">⤢ Compacto</button>
           </div>
         </div>
-        <div class="section-sub rec-tab-sub">Marque os heróis que você já tem, escolha os atributos desejados e toque em <strong>Buscar</strong> para encontrar as combinações de maior score.</div>
+        <div class="section-sub rec-tab-sub">Marque os heróis que você já tem, escolha os atributos desejados e veja as combinações de maior score.</div>
 
         <div class="rec-layout">
           <div class="rec-controls-col">
@@ -176,17 +178,12 @@
             <div class="rec-sticky-dock" id="recStickyDock">
               <!-- Barra fina 1 linha do modo compacto -->
               <div class="rec-compact-bar">
-                <span class="rec-compact-info" id="recCompactInfo">Time 6 • Score — • 0/6</span>
-                <div class="rec-compact-sizes" id="recCompactSizeBar" role="group" aria-label="Tamanho do time">
-                  <button type="button" class="rec-csz-btn" data-rec-size="5">5</button>
-                  <button type="button" class="rec-csz-btn active" data-rec-size="6">6</button>
-                  <button type="button" class="rec-csz-btn" data-rec-size="7">7</button>
-                  <button type="button" class="rec-csz-btn" data-rec-size="8">8</button>
-                </div>
+                <button type="button" class="rec-cbar-btn" id="btnRecCompactNav" aria-label="Abrir navegação" aria-expanded="false" title="Trocar aba">☰</button>
+                <span class="rec-compact-info" id="recCompactInfo">Score — • 0/6</span>
                 <div class="rec-compact-actions">
-                  <button type="button" class="mini-btn rec-sugg-undo" id="btnRecCompactSearch" style="display:none;" title="Atualizar resultados">🔍</button>
-                  <button type="button" class="mini-btn rec-sugg-undo" id="btnRecCompactUndo" style="display:none;" title="Desfazer último herói">↩ Desfazer</button>
-                  <button type="button" class="mini-btn rec-compact-exit-btn" id="btnRecExitCompact" title="Voltar ao modo normal">⤡ Normal</button>
+                  <button type="button" class="rec-cbar-btn rec-sugg-undo" id="btnRecCompactSearch" style="display:none;" aria-label="Calcular recomendações" title="Atualizar resultados">🔍</button>
+                  <button type="button" class="rec-cbar-btn rec-sugg-undo" id="btnRecCompactUndo" aria-label="Desfazer última ação" title="Desfazer" disabled>↩</button>
+                  <button type="button" class="rec-cbar-btn rec-compact-exit-btn" id="btnRecExitCompact" aria-label="Voltar ao modo normal" title="Voltar ao modo normal">⤡</button>
                 </div>
               </div>
 
@@ -200,20 +197,17 @@
                   <button type="button" class="btn btn-gold" id="btnRecSearch" style="padding:7px 12px;">🔍 Buscar</button>
                 </div>
               </div>
-              <div class="rec-suggest-strip" id="recSuggestStrip" aria-live="polite" style="display:none;"></div>
+              <div class="rec-suggest-strip" id="recSuggestStrip" style="display:none;"></div>
             </div>
 
-            <!-- Linha compacta: Contexto rápido (Líder, Dummy, Emblemas) -->
-            <div class="rec-compact-ctx-strip" id="recCompactCtxStrip" aria-label="Contexto rápido da partida"></div>
-
             <!-- Linha compacta: Meus heróis marcados -->
-            <div class="rec-compact-owned" id="recCompactOwned" aria-label="Meus heróis marcados"></div>
+            <div class="rec-compact-owned is-empty" id="recCompactOwned" aria-label="Meus heróis marcados"></div>
 
             <!-- Botões acordeão do modo compacto -->
             <div class="rec-compact-acc-bar">
               <button type="button" class="mini-btn rec-acc-btn" id="btnRecAccHeroes" aria-expanded="false">＋ Heróis</button>
-              <button type="button" class="mini-btn rec-acc-btn" id="btnRecAccContext" aria-expanded="false">👑 Líder/Dummy</button>
-              <button type="button" class="mini-btn rec-acc-btn" id="btnRecAccComps" aria-expanded="false">Ver comps</button>
+              <button type="button" class="mini-btn rec-acc-btn" id="btnRecAccContext" aria-expanded="false">⚙ T6</button>
+              <button type="button" class="mini-btn rec-acc-btn" id="btnRecAccComps" aria-expanded="false">📋 Comps</button>
             </div>
 
             <!-- Alerta de conflito / validação -->
@@ -255,14 +249,14 @@
               <!-- Boneco de Atributo (Dummy de Missão / Modificador) -->
               <div class="rec-dummy-box" id="recDummyBox">
                 <div class="rec-dummy-head">
-                  <span class="rec-dummy-title">🪆 Boneco Extra (Dummy) <span class="pill-s12" style="font-size:8.5px;">0 VAGAS</span></span>
+                  <span class="rec-dummy-title">🪆 Boneco Extra (Dummy) <span class="pill-s12" style="font-size:10.5px;">0 VAGAS</span></span>
                   <button type="button" class="mini-btn" id="btnRecToggleDummy">Ativar</button>
                 </div>
                 <div class="rec-dummy-selectors" id="recDummySelectors" style="display:none;">
                   <select class="rec-select" id="selRecDummyOrigin" aria-label="Origem do Boneco"></select>
                   <select class="rec-select" id="selRecDummyClass" aria-label="Classe do Boneco"></select>
                 </div>
-                <div id="recDummyHint" style="font-size:9.5px;color:var(--text-secondary);">
+                <div id="recDummyHint" style="font-size:12px;color:var(--text-secondary);">
                   Não ocupa vaga no time e soma +1 Origem e +1 Classe (Missão / Boneco de Atributo).
                 </div>
               </div>
@@ -295,7 +289,18 @@
                 <button type="button" class="rec-seg-btn" data-rec-mode="pool">Usar só os que tenho</button>
               </div>
 
-              <div class="matrix-wrap" style="margin-bottom:0;">
+              <div class="rec-seg-2" id="recHeroViewBar" role="group" aria-label="Visualização de heróis">
+                <button type="button" class="rec-seg-btn active" data-rec-hero-view="list">Lista rápida</button>
+                <button type="button" class="rec-seg-btn" data-rec-hero-view="matrix">Matriz 6×6</button>
+              </div>
+
+              <div class="rec-hero-list-wrap" id="recHeroListWrap">
+                <input type="search" class="search-input" id="recHeroSearch" placeholder="Buscar herói..." aria-label="Buscar herói por nome" />
+                <div class="filter-chips" id="recHeroOriginFilters"></div>
+                <div class="rec-hero-quick-grid" id="recHeroQuickGrid"></div>
+              </div>
+
+              <div class="matrix-wrap" id="recHeroMatrixWrap" style="margin-bottom:0;">
                 <div class="matrix-grid" id="recHeroGrid"></div>
               </div>
             </div>
@@ -323,6 +328,11 @@
           </div>
 
           <div class="rec-results-col">
+            <!-- Botão para filtrar atributos no modo compacto (fora do fluxo principal das comps) -->
+            <div class="rec-compact-traits-bar" id="recCompactTraitsToggleWrap">
+              <button type="button" class="mini-btn rec-acc-btn" id="btnRecToggleTraits" aria-expanded="false">⚙ Filtrar atributos (0)</button>
+            </div>
+
             <!-- Aviso de resultados desatualizados -->
             <div class="rec-stale-banner" id="recStaleBanner">
               <span>⚠️ Filtros alterados. Resultados abaixo estão desatualizados.</span>
@@ -335,7 +345,7 @@
                 <div class="rec-spinner"></div>
                 <div>
                   <div style="font-size:12.5px;font-weight:800;">Calculando melhores combinações…</div>
-                  <div style="font-size:10.5px;color:var(--text-secondary);">Executando em segundo plano (Web Worker)</div>
+                  <div style="font-size:12px;color:var(--text-secondary);">Executando em segundo plano (Web Worker)</div>
                 </div>
               </div>
               <button type="button" class="btn btn-danger" id="btnRecCancelBox" style="padding:6px 10px;">Cancelar</button>
@@ -343,6 +353,9 @@
 
             <!-- Resumo no topo dos resultados -->
             <div class="rec-summary-bar" id="recSummaryBar" style="display:none;"></div>
+
+            <!-- Bônus globais da partida (1x acima da lista) -->
+            <div class="rec-global-bonus-bar" id="recGlobalBonusBar" style="display:none;"></div>
 
             <!-- Lista de resultados + paginação -->
             <div class="comp-list" id="recResultsList"></div>
@@ -356,22 +369,19 @@
 
     <!-- BOTTOM NAVIGATION (3 TABS) -->
     <nav class="bottom-nav" aria-label="Navegação principal">
-      <button class="nav-btn active" data-tab="builder" aria-current="page">
-        <span class="nav-ico">⬡</span>
+      <button class="nav-btn" data-tab="builder" aria-current="false">
+        <span class="nav-ico" aria-hidden="true">⬡</span>
         <span class="nav-lbl">Builder</span>
       </button>
       <button class="nav-btn" data-tab="matrix" aria-current="false">
-        <span class="nav-ico">▦</span>
+        <span class="nav-ico" aria-hidden="true">▦</span>
         <span class="nav-lbl">Matriz</span>
       </button>
-      <button class="nav-btn" data-tab="recommender" aria-current="false">
-        <span class="nav-ico">🎯</span>
+      <button class="nav-btn active" data-tab="recommender" aria-current="page">
+        <span class="nav-ico" aria-hidden="true">🎯</span>
         <span class="nav-lbl">Recom.</span>
       </button>
     </nav>
-
-    <!-- Botão flutuante de navegação (visível apenas no modo compacto da aba Recom.) -->
-    <button type="button" class="rec-compact-nav-fab" id="btnRecCompactNav" title="Abrir navegação" aria-label="Abrir navegação" aria-expanded="false">☰</button>
   </div>
 
   <!-- FLOATING DRAG GHOST -->
@@ -381,13 +391,13 @@
   </div>
 
   <!-- UNIVERSAL PICKER MODAL (RULER / MODIFIER / EQUIPMENT) -->
-  <div class="modal-backdrop" id="pickerModal" role="dialog" aria-modal="true">
+  <div class="modal-backdrop" id="pickerModal" role="dialog" aria-modal="true" aria-labelledby="pickerTitle">
     <div class="modal-sheet">
       <div class="modal-title">
         <span id="pickerTitle">Selecionar</span>
-        <button class="icon-btn" id="btnClosePicker" style="width:28px;height:28px;">✕</button>
+        <button type="button" class="icon-btn" id="btnClosePicker" aria-label="Fechar seletor">✕</button>
       </div>
-      <input type="search" class="search-input" id="pickerSearch" placeholder="Filtrar..." />
+      <input type="search" class="search-input" id="pickerSearch" placeholder="Filtrar..." aria-label="Filtrar opções" />
       <div class="filter-chips" id="pickerChips" style="margin-bottom:0;"></div>
       <div class="picker-list" id="pickerList"></div>
     </div>
@@ -395,7 +405,7 @@
 
   <!-- TOAST -->
   <div class="toast-wrap">
-    <div class="toast" id="toastEl">
+    <div class="toast" id="toastEl" role="status" aria-live="polite">
       <span id="toastText"></span>
       <button class="toast-action" id="toastActionBtn" style="display:none;"></button>
     </div>

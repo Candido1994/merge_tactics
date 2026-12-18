@@ -11,16 +11,19 @@ import {
 } from "../data.js";
 import {
   state,
+  isCompactViewport,
   saveBoardStorage,
   saveRecommenderStorage,
   pushHistory,
+  updateUndoBtn,
   teamCap
 } from "../state.js";
 import {
   unitsArrayToBoard,
   copyBuildText,
   showToast,
-  escapeHtml
+  escapeHtml,
+  debounce
 } from "../utils.js";
 import { openPicker } from "../picker.js";
 
@@ -43,8 +46,8 @@ const RECOMMENDER_CACHE_LIMIT = 30;
 const REC_SUGGEST_COUNT = 8;
 const REC_SUGGEST_TIER = "s"; // "s" | "sa"
 const REC_AUTO_SEARCH_DEBOUNCE_MS = 150;
-const REC_TAP_FEEDBACK_MS = 140;
-const REC_UNDO_TIMEOUT_MS = 5000;
+const REC_TAP_FEEDBACK_MS = 260;
+const REC_UNDO_MAX = 15;
 
 const REC_ALL_TRAITS = [...ORIGINS, ...CLASSES];
 const REC_TRAIT_IDX = {};
@@ -62,8 +65,8 @@ let recommenderSuggWorkerUrl = null;
 let recommenderSuggJobId = 0;
 
 let recommenderAutoTimer = null;
-let recommenderUndoTimer = null;
 let recommenderTapTimer = null;
+let lastCompactViewport = isCompactViewport();
 
 export function getRecommendedTeamSizeFromRuler(rulerId = state.rulerId) {
   const ruler = rulerId ? RULER_MAP[rulerId] : null;
@@ -253,10 +256,84 @@ function computeSuggestionsFromStats(suggestStats, ownedIds, isLocalEstimate = f
   };
 }
 
-function clearRecommenderUndo() {
-  clearTimeout(recommenderUndoTimer);
-  recommenderUndoTimer = null;
-  state.recommender.undoPick = null;
+function captureRecommenderSnapshot() {
+  const r = state.recommender;
+  const prevData = getCurrentSuggestionData() || r.lastDisplayedSuggestions;
+  return {
+    ownedIds: [...r.ownedIds],
+    mode: r.mode,
+    teamSize: r.teamSize,
+    teamSizeManual: r.teamSizeManual,
+    desiredTraits: [...r.desiredTraits],
+    traitMin: r.traitMin,
+    traitLogic: r.traitLogic,
+    emblemTraits: [...(r.emblemTraits || [])],
+    dummyEnabled: !!r.dummyEnabled,
+    dummyOrigin: r.dummyOrigin,
+    dummyClass: r.dummyClass,
+    prevData: prevData
+      ? {
+          bestS: prevData.bestS,
+          bestA: prevData.bestA,
+          eliteTotal: prevData.eliteTotal,
+          items: (prevData.items || []).map(s => ({ ...s })),
+          isLocalEstimate: true
+        }
+      : null
+  };
+}
+
+export function pushRecommenderHistory(label = "") {
+  const r = state.recommender;
+  const snap = captureRecommenderSnapshot();
+  snap.label = label;
+  r.undoStack.push(snap);
+  if (r.undoStack.length > REC_UNDO_MAX) r.undoStack.shift();
+  updateUndoBtn();
+}
+
+function announceRecommender(msg) {
+  const el = document.getElementById("recLiveRegion");
+  if (!el) return;
+  el.textContent = "";
+  setTimeout(() => { el.textContent = msg; }, 20);
+}
+
+export function undoRecommender() {
+  const r = state.recommender;
+  if (!r.undoStack || !r.undoStack.length) return;
+  const snap = r.undoStack.pop();
+
+  if (recommenderTapTimer) {
+    clearTimeout(recommenderTapTimer);
+    recommenderTapTimer = null;
+  }
+
+  r.ownedIds = snap.ownedIds;
+  r.mode = snap.mode;
+  r.teamSize = snap.teamSize;
+  r.teamSizeManual = snap.teamSizeManual;
+  r.desiredTraits = snap.desiredTraits;
+  r.traitMin = snap.traitMin;
+  r.traitLogic = snap.traitLogic;
+  r.emblemTraits = snap.emblemTraits;
+  r.dummyEnabled = snap.dummyEnabled;
+  r.dummyOrigin = snap.dummyOrigin;
+  r.dummyClass = snap.dummyClass;
+
+  const ownedSet = new Set(r.ownedIds);
+  if (snap.prevData && Array.isArray(snap.prevData.items)) {
+    const restoredItems = snap.prevData.items.filter(s => !ownedSet.has(s.id));
+    r.localSuggestions = restoredItems.length > 0
+      ? { ...snap.prevData, items: restoredItems, isLocalEstimate: true }
+      : null;
+  } else {
+    r.localSuggestions = null;
+  }
+
+  markRecommenderDirty({ preserveLocal: true, preserveUndo: true });
+  updateUndoBtn();
+  announceRecommender("Última ação no Recomendador desfeita.");
 }
 
 function getCurrentSuggestionData() {
@@ -384,24 +461,26 @@ function sellBlockerHero(heroId) {
   const idx = state.recommender.ownedIds.indexOf(heroId);
   if (idx < 0) return;
   const name = TROOP_MAP[heroId] ? TROOP_MAP[heroId].name : "Tropa";
+  pushRecommenderHistory(`Vender ${name}`);
   state.recommender.ownedIds.splice(idx, 1);
-  clearRecommenderUndo();
-  markRecommenderDirty();
-  showToast(`💸 ${name} vendida! Recalculando melhor comp...`);
+  markRecommenderDirty({ preserveUndo: true });
+  showToast(`💸 ${name} vendida!`, "Desfazer", undoRecommender);
+  announceRecommender(`${name} vendida.`);
 }
 
 function swapBlockerHero(heroId, replacementId) {
   const r = state.recommender;
+  const oldName = TROOP_MAP[heroId] ? TROOP_MAP[heroId].name : "Tropa";
+  const newName = TROOP_MAP[replacementId] ? TROOP_MAP[replacementId].name : "nova tropa";
+  pushRecommenderHistory(`Trocar ${oldName}`);
   const idx = r.ownedIds.indexOf(heroId);
   if (idx >= 0) r.ownedIds.splice(idx, 1);
   if (replacementId && TROOP_MAP[replacementId] && !r.ownedIds.includes(replacementId)) {
     r.ownedIds.push(replacementId);
   }
-  const oldName = TROOP_MAP[heroId] ? TROOP_MAP[heroId].name : "Tropa";
-  const newName = TROOP_MAP[replacementId] ? TROOP_MAP[replacementId].name : "nova tropa";
-  clearRecommenderUndo();
-  markRecommenderDirty();
-  showToast(`🔄 ${oldName} vendida → ${newName} adicionada!`);
+  markRecommenderDirty({ preserveUndo: true });
+  showToast(`🔄 ${oldName} → ${newName}!`, "Desfazer", undoRecommender);
+  announceRecommender(`${oldName} trocada por ${newName}.`);
 }
 
 function renderBlockerBanner() {
@@ -411,39 +490,48 @@ function renderBlockerBanner() {
   if (!blockers.length) {
     banner.classList.remove("show");
     banner.innerHTML = "";
+    state.recommender.showAllBlockers = false;
     return;
   }
 
-  const rowsHtml = blockers.map(b => {
+  const bestTarget = blockers[0];
+  const oldS = bestTarget.oldS >= 0 ? bestTarget.oldS : 0;
+  const bestNewS = bestTarget.newS;
+  const showAll = !!state.recommender.showAllBlockers;
+  const visibleBlockers = showAll ? blockers : blockers.slice(0, 2);
+  const hiddenCount = blockers.length - visibleBlockers.length;
+
+  const rowsHtml = visibleBlockers.map(b => {
     const h = b.hero;
     const rep = b.replacement;
-    let reason = "";
-    if (b.unlocksValid) {
-      reason = `impede fechar os atributos desejados (sem ela: <strong>Score ${b.newS}</strong>)`;
-    } else if (b.improvesScore) {
-      reason = `limita o time a Score ${b.oldS} (vendendo: <strong>Score ${b.newS}</strong>)`;
-    } else {
-      reason = `força tropa bloqueada por missão (sem ela: <strong>Score ${b.newS}</strong> liberado)`;
-    }
+    const gainTxt = b.unlocksValid
+      ? `libera Score ${b.newS}`
+      : (b.improvesScore ? `+${b.newS - oldS} Score` : `sem missão (S${b.newS})`);
+    const swapLabel = rep ? `⇄ ${rep.icon} ${escapeHtml(rep.short)}` : "";
     const swapBtn = rep
-      ? `<button type="button" class="rec-swap-btn" data-swap-from="${h.id}" data-swap-to="${rep.id}" title="Vender ${escapeHtml(h.name)} e comprar ${escapeHtml(rep.name)}">🔄 Trocar por ${rep.icon} ${escapeHtml(rep.short)}</button>`
+      ? `<button type="button" class="rec-swap-btn" data-swap-from="${h.id}" data-swap-to="${rep.id}" aria-label="Trocar ${escapeHtml(h.name)} por ${escapeHtml(rep.name)}">${swapLabel}</button>`
       : "";
     return `
       <div class="rec-blocker-row">
-        <span class="rec-blocker-desc">${h.icon} <strong>${escapeHtml(h.name)}</strong> ${reason}</span>
+        <span class="rec-blocker-desc">${h.icon} <strong>${escapeHtml(h.name)}</strong> · ${gainTxt}</span>
         <span class="rec-blocker-actions">
-          <button type="button" class="rec-sell-btn" data-sell-hero="${h.id}">💸 Vender</button>
+          <button type="button" class="rec-sell-btn" data-sell-hero="${h.id}" aria-label="Vender ${escapeHtml(h.name)}">💸 Vender</button>
           ${swapBtn}
         </span>
       </div>
     `;
   }).join("");
 
+  const moreBtnHtml = blockers.length > 2
+    ? `<button type="button" class="rec-blocker-more-btn" id="btnRecBlockerMore">${showAll ? "▴ Mostrar principais" : `▾ Ver +${hiddenCount} opções`}</button>`
+    : "";
+
   banner.innerHTML = `
     <div class="rec-blocker-head">
-      <span>⚠️ Tropa(s) atrapalhando a melhor combinação</span>
+      <span>⚠️ Score ${oldS} → ${bestNewS} vendendo ou trocando 1 peça</span>
     </div>
     <div class="rec-blocker-list">${rowsHtml}</div>
+    ${moreBtnHtml}
   `;
   banner.classList.add("show");
 
@@ -453,6 +541,13 @@ function renderBlockerBanner() {
   banner.querySelectorAll("[data-swap-from]").forEach(btn => {
     btn.addEventListener("click", () => swapBlockerHero(btn.dataset.swapFrom, btn.dataset.swapTo));
   });
+  const moreBtn = document.getElementById("btnRecBlockerMore");
+  if (moreBtn) {
+    moreBtn.addEventListener("click", () => {
+      state.recommender.showAllBlockers = !state.recommender.showAllBlockers;
+      renderBlockerBanner();
+    });
+  }
 }
 
 function getRecommenderValidation() {
@@ -534,10 +629,10 @@ export function markRecommenderDirty(opts = {}) {
   if (r.lastResult) r.stale = true;
   if (r.suggResult) r.suggStale = true;
   if (!opts.preserveLocal) r.localSuggestions = null;
-  if (!opts.preserveUndo) clearRecommenderUndo();
 
   saveRecommenderStorage();
   scheduleRecommenderAutoSearch();
+  updateUndoBtn();
   renderRecommenderControls();
   renderRecommenderResults({ skipSuggestions: !!opts.deferSuggestionsRender });
   if (!opts.deferSuggestionsRender) {
@@ -548,7 +643,9 @@ export function markRecommenderDirty(opts = {}) {
 function toggleRecommenderHero(troopId, opts = {}) {
   if (!TROOP_MAP[troopId]) return;
   const r = state.recommender;
+  const troop = TROOP_MAP[troopId];
   const fromSuggestion = !!opts.fromSuggestion;
+  const fromCompactOwned = !!opts.fromCompactOwned;
   const existingIdx = r.ownedIds.indexOf(troopId);
 
   if (fromSuggestion && existingIdx >= 0) return;
@@ -558,53 +655,35 @@ function toggleRecommenderHero(troopId, opts = {}) {
     recommenderTapTimer = null;
   }
 
-  const prevData = getCurrentSuggestionData() || r.lastDisplayedSuggestions;
+  pushRecommenderHistory(existingIdx >= 0 ? `Remover ${troop.name}` : `Adicionar ${troop.name}`);
 
   if (existingIdx >= 0) {
     r.ownedIds.splice(existingIdx, 1);
-    const keepUndo = !(r.undoPick && r.undoPick.heroId === troopId);
-    if (!keepUndo) clearRecommenderUndo();
-    markRecommenderDirty({ preserveLocal: false, preserveUndo: false });
+    markRecommenderDirty({ preserveLocal: false, preserveUndo: true });
+    if (fromCompactOwned) {
+      showToast(`${troop.icon} ${troop.name} removido.`, "Desfazer", undoRecommender);
+    }
+    announceRecommender(`${troop.name} removido.`);
     return;
   }
 
   r.ownedIds.push(troopId);
-
-  if (fromSuggestion) {
-    clearTimeout(recommenderUndoTimer);
-    r.undoPick = {
-      heroId: troopId,
-      prevData: prevData
-        ? {
-            bestS: prevData.bestS,
-            bestA: prevData.bestA,
-            eliteTotal: prevData.eliteTotal,
-            items: (prevData.items || []).map(s => ({ ...s })),
-            isLocalEstimate: true
-          }
-        : null
-    };
-    recommenderUndoTimer = setTimeout(() => {
-      recommenderUndoTimer = null;
-      if (state.recommender.undoPick) {
-        state.recommender.undoPick = null;
-        renderRecommenderSuggestions();
-      }
-    }, REC_UNDO_TIMEOUT_MS);
-  } else {
-    clearRecommenderUndo();
-  }
 
   const instant = computeInstantLocalSuggestions();
   r.localSuggestions = instant || null;
 
   if (fromSuggestion && opts.chipEl) {
     opts.chipEl.classList.add("just-tapped");
+    opts.chipEl.disabled = true;
+    const pctEl = opts.chipEl.querySelector(".rec-sugg-pct");
+    if (pctEl) pctEl.textContent = "✓";
+
     markRecommenderDirty({
       preserveLocal: true,
       preserveUndo: true,
       deferSuggestionsRender: true
     });
+    announceRecommender(`${troop.name} adicionado.`);
     recommenderTapTimer = setTimeout(() => {
       recommenderTapTimer = null;
       renderRecommenderSuggestions();
@@ -612,36 +691,10 @@ function toggleRecommenderHero(troopId, opts = {}) {
   } else {
     markRecommenderDirty({
       preserveLocal: true,
-      preserveUndo: fromSuggestion
+      preserveUndo: true
     });
+    announceRecommender(`${troop.name} adicionado.`);
   }
-}
-
-function undoLastSuggestionPick() {
-  const r = state.recommender;
-  if (!r.undoPick) return;
-  const { heroId, prevData } = r.undoPick;
-
-  if (recommenderTapTimer) {
-    clearTimeout(recommenderTapTimer);
-    recommenderTapTimer = null;
-  }
-  clearRecommenderUndo();
-
-  const idx = r.ownedIds.indexOf(heroId);
-  if (idx >= 0) r.ownedIds.splice(idx, 1);
-
-  const ownedSet = new Set(r.ownedIds);
-  if (prevData && Array.isArray(prevData.items)) {
-    const restoredItems = prevData.items.filter(s => !ownedSet.has(s.id));
-    r.localSuggestions = restoredItems.length > 0
-      ? { ...prevData, items: restoredItems, isLocalEstimate: true }
-      : null;
-  } else {
-    r.localSuggestions = null;
-  }
-
-  markRecommenderDirty({ preserveLocal: true, preserveUndo: false });
 }
 
 function createRecommenderWorkerSource() {
@@ -1543,31 +1596,29 @@ function copyRecommendation(ids, rankNum, s, a) {
   copyBuildText(boardObj, `Recomendação #${rankNum} (s=${s}, a=${a})${dummyTxt}`, state.rulerId, state.modifierId);
 }
 
-function formatSuggestStripTitle(hasOwned, bestS, bestA) {
-  const hasScore = typeof bestS === "number" && bestS >= 0;
-  if (!hasScore) {
-    return hasOwned ? "Próximo herói" : "Mais presentes nas melhores comps";
-  }
-  const saPart = (REC_SUGGEST_TIER === "sa" && typeof bestA === "number" && bestA >= 0)
-    ? ` • ${bestA} ativos`
-    : "";
-  return hasOwned
-    ? `Próximo herói • melhor possível: Score ${bestS}${saPart}`
-    : `Mais presentes nas melhores comps • Score ${bestS}${saPart}`;
+function formatSuggestStripTitle(hasOwned, eliteTotal, isAllTied = false) {
+  const countTxt = typeof eliteTotal === "number" && eliteTotal > 0
+    ? `${eliteTotal.toLocaleString("pt-BR")} comps`
+    : "comps";
+  const prefix = hasOwned ? "Próx." : "1º";
+  const tiePart = isAllTied ? " (Empate)" : "";
+  return `${prefix} • % em ${countTxt}${tiePart}`;
 }
 
 export function toggleRecommenderCompactNav(forceState = null) {
   const shell = document.querySelector(".app-shell");
-  const fab = document.getElementById("btnRecCompactNav");
-  if (!shell || !fab) return;
+  const navBtn = document.getElementById("btnRecCompactNav");
+  if (!shell || !navBtn) return;
   const canOpen = shell.classList.contains("rec-compact-active");
   const nextOpen = canOpen
     ? (typeof forceState === "boolean" ? forceState : !shell.classList.contains("nav-open"))
     : false;
   shell.classList.toggle("nav-open", nextOpen);
-  fab.textContent = nextOpen ? "✕" : "☰";
-  fab.setAttribute("aria-expanded", nextOpen ? "true" : "false");
-  fab.setAttribute("title", nextOpen ? "Fechar navegação" : "Abrir navegação");
+  navBtn.textContent = nextOpen ? "✕" : "☰";
+  navBtn.classList.toggle("is-open", nextOpen);
+  navBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+  navBtn.setAttribute("aria-label", nextOpen ? "Fechar navegação" : "Abrir navegação");
+  navBtn.setAttribute("title", nextOpen ? "Fechar navegação" : "Trocar aba");
 }
 
 export function syncRecommenderCompactShell() {
@@ -1585,19 +1636,23 @@ export function syncRecommenderCompactShell() {
     panel.classList.toggle("rec-show-heroes", !!r.compact && !!r.compactShowHeroes);
     panel.classList.toggle("rec-show-context", !!r.compact && !!r.compactShowContext);
     panel.classList.toggle("rec-show-comps", !!r.compact && !!r.compactShowComps);
+    panel.classList.toggle("rec-show-traits", !!r.compact && !!r.compactShowTraits);
   }
   syncRecSuggestStripPlacement();
 }
 
-function setRecommenderCompact(enabled, isManual = true) {
+export function setRecommenderCompact(enabled, isManual = true) {
   const r = state.recommender;
   const next = !!enabled;
+  if (isManual) {
+    r.compactOverride = next;
+  }
   r.compact = next;
-  if (isManual) r.compactManual = true;
   if (next) {
     r.compactShowHeroes = false;
     r.compactShowContext = false;
     r.compactShowComps = false;
+    r.compactShowTraits = false;
   }
   toggleRecommenderCompactNav(false);
   saveRecommenderStorage();
@@ -1605,55 +1660,33 @@ function setRecommenderCompact(enabled, isManual = true) {
   renderRecommender();
 }
 
+export function handleViewportResize() {
+  const nowCompact = isCompactViewport();
+  const r = state.recommender;
+  if (nowCompact !== lastCompactViewport) {
+    lastCompactViewport = nowCompact;
+    r.compactOverride = null;
+    if (r.compact !== nowCompact) {
+      setRecommenderCompact(nowCompact, false);
+      return;
+    }
+  }
+  syncRecSuggestStripPlacement();
+  if (state.activeTab === "recommender") {
+    renderRecommenderSuggestions();
+  }
+}
+
 function renderRecommenderCompactUI() {
   const r = state.recommender;
   const infoEl = document.getElementById("recCompactInfo");
   const undoEl = document.getElementById("btnRecCompactUndo");
-  const ctxStripEl = document.getElementById("recCompactCtxStrip");
+  const exitEl = document.getElementById("btnRecExitCompact");
   const ownedEl = document.getElementById("recCompactOwned");
   const btnHeroes = document.getElementById("btnRecAccHeroes");
   const btnContext = document.getElementById("btnRecAccContext");
   const btnComps = document.getElementById("btnRecAccComps");
-
-  if (ctxStripEl) {
-    const ruler = state.rulerId ? RULER_MAP[state.rulerId] : null;
-    const rTrait = (ruler && ruler.traitBonus && TRAIT_MAP[ruler.traitBonus]) ? TRAIT_MAP[ruler.traitBonus] : null;
-    const rSizeTxt = (ruler && ruler.teamSizeDelta) ? ` (${ruler.teamSizeDelta > 0 ? "+1" : "-1"} Eq.)` : "";
-    const rulerChipTxt = ruler
-      ? `${ruler.icon} ${ruler.name}${rTrait ? ` (+1 ${rTrait.name})` : rSizeTxt}`
-      : "👑 Sem Líder";
-
-    const dOrigin = TRAIT_MAP[r.dummyOrigin];
-    const dClass = TRAIT_MAP[r.dummyClass];
-    const dummyChipTxt = r.dummyEnabled
-      ? `🪆 ${dOrigin ? `${dOrigin.icon} ${dOrigin.name}` : ""}/${dClass ? `${dClass.icon} ${dClass.name}` : ""}`
-      : "🪆 Dummy: Off";
-
-    const embCount = (r.emblemTraits || []).length;
-    const embChipTxt = embCount > 0 ? `🎒 +${embCount} Emb.` : "🎒 +Emb.";
-
-    ctxStripEl.innerHTML = `
-      <button type="button" class="rec-cctx-pill${ruler ? " has-ruler" : ""}" id="btnRecCompactRulerChip" title="Trocar Líder ativo">${escapeHtml(rulerChipTxt)}</button>
-      <button type="button" class="rec-cctx-pill${r.dummyEnabled ? " has-dummy" : ""}" id="btnRecCompactDummyChip" title="Ativar/Desativar Boneco Extra (Dummy)">${escapeHtml(dummyChipTxt)}</button>
-      <button type="button" class="rec-cctx-pill${embCount > 0 ? " has-emblem" : ""}" id="btnRecCompactEmblemChip" title="Gerenciar Emblemas e Modificador">${escapeHtml(embChipTxt)}</button>
-    `;
-
-    document.getElementById("btnRecCompactRulerChip").addEventListener("click", () => openPicker("ruler"));
-    document.getElementById("btnRecCompactDummyChip").addEventListener("click", () => {
-      const wasEnabled = state.recommender.dummyEnabled;
-      state.recommender.dummyEnabled = !wasEnabled;
-      if (!wasEnabled) {
-        state.recommender.compactShowContext = true;
-        syncRecommenderCompactShell();
-      }
-      markRecommenderDirty();
-    });
-    document.getElementById("btnRecCompactEmblemChip").addEventListener("click", () => {
-      state.recommender.compactShowContext = !state.recommender.compactShowContext;
-      syncRecommenderCompactShell();
-      renderRecommenderCompactUI();
-    });
-  }
+  const btnToggleTraits = document.getElementById("btnRecToggleTraits");
 
   if (infoEl) {
     const suggData = getCurrentSuggestionData();
@@ -1664,15 +1697,18 @@ function renderRecommenderCompactUI() {
       scoreVal = r.lastResult.bestS;
     }
     const scoreTxt = scoreVal >= 0 ? String(scoreVal) : "—";
-    infoEl.textContent = `Time ${r.teamSize} • Score ${scoreTxt} • ${r.ownedIds.length}/${r.teamSize}`;
+    const poolSuffix = r.mode === "pool" ? " • Pool" : "";
+    infoEl.textContent = `Score ${scoreTxt} • ${r.ownedIds.length}/${r.teamSize}${poolSuffix}`;
   }
 
-  document.querySelectorAll("#recCompactSizeBar .rec-csz-btn").forEach(b => {
-    b.classList.toggle("active", Number(b.dataset.recSize) === r.teamSize);
-  });
-
   if (undoEl) {
-    undoEl.style.display = r.undoPick ? "inline-flex" : "none";
+    const canUndo = r.undoStack.length > 0;
+    undoEl.disabled = !canUndo;
+    undoEl.setAttribute("aria-label", canUndo ? `Desfazer (${r.undoStack.length})` : "Nada para desfazer");
+  }
+
+  if (exitEl) {
+    exitEl.textContent = window.innerWidth >= 300 ? "⤡ Normal" : "⤡";
   }
 
   const compactSearchBtn = document.getElementById("btnRecCompactSearch");
@@ -1682,24 +1718,30 @@ function renderRecommenderCompactUI() {
   }
 
   if (ownedEl) {
-    const countHtml = `<span class="rec-owned-mini-count" title="Meus heróis marcados">${r.ownedIds.length}/${r.teamSize}</span>`;
     if (!r.ownedIds.length) {
-      ownedEl.innerHTML = `${countHtml}<span class="rec-owned-mini-empty">Toque num herói acima para marcar</span>`;
+      ownedEl.classList.add("is-empty");
+      ownedEl.innerHTML = "";
     } else {
+      ownedEl.classList.remove("is-empty");
       const blockerSet = new Set(getActiveBlockers().map(b => b.hero.id));
-      const iconsHtml = r.ownedIds.map(id => {
+      ownedEl.innerHTML = r.ownedIds.map(id => {
         const t = TROOP_MAP[id];
         if (!t) return "";
         const isBlk = blockerSet.has(id);
-        const tip = isBlk
-          ? `⚠️ ${t.name} está atrapalhando o melhor score — toque para vender`
-          : `Desmarcar ${t.name}`;
-        return `<button type="button" class="rec-owned-mini${isBlk ? " is-blocker" : ""}" data-rec-owned-rm="${t.id}" title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}">${t.icon}</button>`;
+        const label = isBlk
+          ? `Remover ${t.name} (atrapalhando o melhor score)`
+          : `Remover ${t.name}`;
+        return `
+          <button type="button" class="rec-owned-chip${isBlk ? " is-blocker" : ""}" data-rec-owned-rm="${t.id}" aria-label="${escapeHtml(label)}">
+            <span aria-hidden="true">${t.icon}</span>
+            <span>${escapeHtml(t.short)}</span>
+            <span class="rec-owned-chip-rm" aria-hidden="true">${isBlk ? "⚠" : "×"}</span>
+          </button>
+        `;
       }).join("");
-      ownedEl.innerHTML = `${countHtml}${iconsHtml}`;
       ownedEl.querySelectorAll("[data-rec-owned-rm]").forEach(btn => {
         btn.addEventListener("click", () => {
-          toggleRecommenderHero(btn.dataset.recOwnedRm, { fromSuggestion: false });
+          toggleRecommenderHero(btn.dataset.recOwnedRm, { fromSuggestion: false, fromCompactOwned: true });
         });
       });
     }
@@ -1708,19 +1750,34 @@ function renderRecommenderCompactUI() {
   if (btnHeroes) {
     btnHeroes.classList.toggle("open", !!r.compactShowHeroes);
     btnHeroes.setAttribute("aria-expanded", r.compactShowHeroes ? "true" : "false");
-    btnHeroes.textContent = r.compactShowHeroes ? "－ Heróis" : "＋ Heróis";
+    btnHeroes.textContent = r.compactShowHeroes ? "▴ Heróis" : "＋ Heróis";
   }
 
   if (btnContext) {
+    const ruler = state.rulerId ? RULER_MAP[state.rulerId] : null;
+    const embCount = (r.emblemTraits || []).length;
+    const parts = [`T${r.teamSize}`];
+    if (ruler && ruler.traitBonus) parts.push(ruler.icon);
+    if (r.dummyEnabled) parts.push("🪆");
+    if (embCount > 0) parts.push(`+${embCount}E`);
     btnContext.classList.toggle("open", !!r.compactShowContext);
     btnContext.setAttribute("aria-expanded", r.compactShowContext ? "true" : "false");
-    btnContext.textContent = r.compactShowContext ? "▴ Contexto" : "👑 Líder/Dummy";
+    btnContext.textContent = r.compactShowContext ? "▴ Setup" : `⚙ ${parts.join("•")}`;
   }
 
   if (btnComps) {
     btnComps.classList.toggle("open", !!r.compactShowComps);
     btnComps.setAttribute("aria-expanded", r.compactShowComps ? "true" : "false");
-    btnComps.textContent = r.compactShowComps ? "▴ Comps" : "Ver comps";
+    btnComps.textContent = r.compactShowComps ? "▴ Comps" : "📋 Comps";
+  }
+
+  if (btnToggleTraits) {
+    const tCount = r.desiredTraits.length;
+    btnToggleTraits.classList.toggle("open", !!r.compactShowTraits);
+    btnToggleTraits.setAttribute("aria-expanded", r.compactShowTraits ? "true" : "false");
+    btnToggleTraits.textContent = r.compactShowTraits
+      ? `▴ Ocultar atributos (${tCount})`
+      : `⚙ Filtrar atributos (${tCount})`;
   }
 }
 
@@ -1728,7 +1785,6 @@ function renderRecommenderSuggestions() {
   const strip = document.getElementById("recSuggestStrip");
   if (!strip) return;
 
-  // O alerta de venda/troca não depende da faixa de sugestões: atualiza em todos os caminhos de saída.
   renderBlockerBanner();
 
   const r = state.recommender;
@@ -1738,41 +1794,46 @@ function renderRecommenderSuggestions() {
   const isPendingAuto = !!recommenderAutoTimer;
   const isLoading = (isInclude ? r.isSearching : r.isSuggSearching) || isPendingAuto;
   const isStale = isInclude ? r.stale : r.suggStale;
+  const useTwoColCompact = r.compact || window.innerWidth < 360;
   const maxChips = r.compact ? (r.suggestLimit === 4 ? 4 : 8) : REC_SUGGEST_COUNT;
   const fmt = (n) => n.toLocaleString("pt-BR");
 
-  const undoBtnHtml = r.undoPick
+  const undoBtnHtml = (!r.compact && r.undoStack.length > 0)
     ? `<button type="button" class="mini-btn rec-sugg-undo" id="btnRecSuggUndo">↩ Desfazer</button>`
     : "";
 
-  const limitToggleHtml = `
-    <div class="rec-sugg-limit" role="group" aria-label="Quantidade de sugestões">
-      <button type="button" class="rec-sugg-limit-btn${r.suggestLimit === 4 ? " active" : ""}" data-sugg-limit="4">Top 4</button>
-      <button type="button" class="rec-sugg-limit-btn${r.suggestLimit === 8 ? " active" : ""}" data-sugg-limit="8">Top 8</button>
-    </div>
-  `;
-
   const bindHeaderActions = () => {
     const undoBtn = document.getElementById("btnRecSuggUndo");
-    if (undoBtn) undoBtn.addEventListener("click", undoLastSuggestionPick);
-    strip.querySelectorAll("[data-sugg-limit]").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const lim = Number(btn.dataset.suggLimit) === 4 ? 4 : 8;
-        if (state.recommender.suggestLimit === lim) return;
-        state.recommender.suggestLimit = lim;
+    if (undoBtn) undoBtn.addEventListener("click", undoRecommender);
+    const toggleLimBtn = document.getElementById("btnRecToggleSuggestLimit");
+    if (toggleLimBtn) {
+      toggleLimBtn.addEventListener("click", () => {
+        state.recommender.suggestLimit = state.recommender.suggestLimit === 4 ? 8 : 4;
         saveRecommenderStorage();
         renderRecommenderSuggestions();
       });
-    });
+    }
+    const manualCalcBtn = document.getElementById("btnRecSuggManualCalc");
+    if (manualCalcBtn) {
+      manualCalcBtn.addEventListener("click", () => runRecommenderSearch({ auto: false }));
+    }
+    const fixExcessBtn = document.getElementById("btnRecSuggFixExcess");
+    if (fixExcessBtn) {
+      fixExcessBtn.addEventListener("click", () => {
+        pushRecommenderHistory("Trocar modo para Pool");
+        state.recommender.mode = "pool";
+        markRecommenderDirty({ preserveUndo: true });
+      });
+    }
   };
 
-  const renderCompleteMessage = (text) => {
+  const renderStatusMessage = (text, extraClass = "", actionHtml = "") => {
     strip.style.display = "block";
     strip.classList.remove("is-loading", "is-stale");
     strip.innerHTML = `
-      <div class="rec-sugg-complete">
+      <div class="rec-sugg-complete${extraClass ? ` ${extraClass}` : ""}">
         <span>${text}</span>
-        ${undoBtnHtml}
+        <span style="display:inline-flex;gap:6px;align-items:center;">${actionHtml}${undoBtnHtml}</span>
       </div>
     `;
     bindHeaderActions();
@@ -1780,15 +1841,29 @@ function renderRecommenderSuggestions() {
   };
 
   if (isInclude && r.ownedIds.length > r.teamSize) {
-    renderCompleteMessage("✓ Time completo");
+    const diff = r.ownedIds.length - r.teamSize;
+    renderStatusMessage(
+      `⚠ Excesso (${r.ownedIds.length}/${r.teamSize}) — remova ${diff} ou use Só os que tenho`,
+      "is-warning",
+      `<button type="button" class="mini-btn" id="btnRecSuggFixExcess">Usar Pool</button>`
+    );
+    return;
+  }
+
+  if (!canAutoRunRecommender() && isStale && !isLoading) {
+    renderStatusMessage(
+      `Time ${r.teamSize} sem heróis marcados — marque o 1º em ＋ Heróis ou calcule`,
+      "has-blockers",
+      `<button type="button" class="mini-btn btn-gold" id="btnRecSuggManualCalc">🔍 Calcular</button>`
+    );
     return;
   }
 
   if (!isInclude && r.ownedIds.length >= TROOPS.length) {
     const bestPoolS = r.lastResult && r.lastResult.totalValid > 0 ? r.lastResult.bestS : -1;
-    renderCompleteMessage(
+    renderStatusMessage(
       bestPoolS >= 0
-        ? `✓ Você já está no melhor score possível (${bestPoolS})`
+        ? `✓ Melhor score possível (${bestPoolS})`
         : "✓ Time completo"
     );
     return;
@@ -1796,13 +1871,17 @@ function renderRecommenderSuggestions() {
 
   let data = getCurrentSuggestionData();
   const hasLocal = !!(r.localSuggestions && r.localSuggestions.eliteTotal > 0);
+  const blockers = getActiveBlockers();
 
   if (data && data.eliteTotal > 0 && data.items.length === 0 && (!isLoading || data.isLocalEstimate)) {
-    renderCompleteMessage(
-      getActiveBlockers().length
-        ? `Time completo • Score ${data.bestS} com estas tropas — veja as trocas abaixo`
-        : `✓ Você já está no melhor score possível (${data.bestS})`
-    );
+    if (blockers.length) {
+      renderStatusMessage(
+        `⚠ Score ${data.bestS} travado — venda ou troque abaixo`,
+        "has-blockers"
+      );
+    } else {
+      renderStatusMessage(`✓ Você já está no melhor score possível (${data.bestS})`);
+    }
     return;
   }
 
@@ -1815,7 +1894,14 @@ function renderRecommenderSuggestions() {
       renderRecommenderCompactUI();
       return;
     }
-    renderCompleteMessage("✓ Time completo");
+    if (blockers.length) {
+      renderStatusMessage(
+        `⚠ Score ${blockers[0].oldS} travado — veja trocas abaixo`,
+        "has-blockers"
+      );
+    } else {
+      renderStatusMessage("✓ Time completo");
+    }
     return;
   }
 
@@ -1834,11 +1920,11 @@ function renderRecommenderSuggestions() {
       for (let i = 0; i < maxChips; i++) {
         skels += `<div class="rec-sugg-skel" aria-hidden="true"></div>`;
       }
-      const skelTitle = formatSuggestStripTitle(hasOwned, -1, -1);
+      const skelTitle = formatSuggestStripTitle(hasOwned, -1, false);
       strip.innerHTML = `
         <div class="rec-sugg-head">
           <span class="rec-sugg-title">${skelTitle}</span>
-          <span class="rec-sugg-head-right">${limitToggleHtml}${undoBtnHtml}</span>
+          <span class="rec-sugg-head-right"><span class="rec-sugg-loading-dot" aria-label="Calculando">↻</span>${undoBtnHtml}</span>
         </div>
         <div class="rec-sugg-grid">${skels}</div>
       `;
@@ -1870,37 +1956,55 @@ function renderRecommenderSuggestions() {
   strip.classList.toggle("is-loading", isLoading && !hasLocal);
   strip.classList.toggle("is-stale", !isLoading && isStale && !hasLocal);
 
-  const titleText = formatSuggestStripTitle(hasOwned, data.bestS, data.bestA);
+  const distinctPcts = [...new Set(shown.map(it => it.pctLabel))];
+  const isAllTied = distinctPcts.length === 1 && shown.length > 1;
+  const titleText = formatSuggestStripTitle(hasOwned, data.eliteTotal, isAllTied);
   const eliteFmt = fmt(data.eliteTotal);
+  const loadingIndicator = isLoading ? `<span class="rec-sugg-loading-dot" aria-label="Atualizando">↻</span>` : "";
 
-  const chipsHtml = shown.map((item, rankIdx) => {
+  const chipsHtml = shown.map(item => {
     const t = TROOPS[item.idx];
     const orig = TRAIT_MAP[t.origin];
     const cls = TRAIT_MAP[t.cls];
-    const rankClass = rankIdx === 0 ? " rank-1" : (rankIdx === 1 ? " rank-2" : (rankIdx === 2 ? " rank-3" : ""));
+    const tier = isAllTied ? 0 : (distinctPcts.indexOf(item.pctLabel) + 1);
+    const rankClass = isAllTied
+      ? " is-tied-all"
+      : (tier === 1 ? " rank-1" : (tier === 2 ? " rank-2" : (tier === 3 ? " rank-3" : "")));
+    const rankBadge = tier >= 1 && tier <= 3
+      ? `<span class="rec-sugg-rank">#${tier}</span>`
+      : "";
     const missionClass = t.mission ? " is-mission" : "";
     const missionSuffix = t.mission ? " • Bloqueada (Missão)" : "";
+    const displayName = useTwoColCompact ? t.name : t.short;
     const tooltip = `Presente em ${fmt(item.count)} de ${eliteFmt} comps prioritárias${missionSuffix}`;
     return `
-      <button type="button" class="rec-sugg-chip${rankClass}${missionClass}" data-sugg-tid="${t.id}" title="${escapeHtml(tooltip)}" aria-label="${escapeHtml(t.name)} (${item.pctLabel}) — ${escapeHtml(tooltip)}">
+      <button type="button" class="rec-sugg-chip${rankClass}${missionClass}" data-sugg-tid="${t.id}" aria-label="${escapeHtml(t.name)} (${item.pctLabel}) — ${escapeHtml(tooltip)}">
         <span class="rec-sugg-top">
-          <span class="rec-sugg-ico">${t.icon}</span>
+          <span class="rec-sugg-top-left">
+            <span class="rec-sugg-ico" aria-hidden="true">${t.icon}</span>
+            ${rankBadge}
+          </span>
           <span class="rec-sugg-pct">${t.mission ? "🔒 " : ""}${item.pctLabel}</span>
         </span>
         <span class="rec-sugg-bot">
-          <span class="rec-sugg-name">${escapeHtml(t.short)}</span>
+          <span class="rec-sugg-name">${escapeHtml(displayName)}</span>
           <span class="rec-sugg-traits" aria-hidden="true">${orig.icon}${cls.icon}</span>
         </span>
       </button>
     `;
   }).join("");
 
+  const moreBtnHtml = (r.compact && fullItems.length > 4)
+    ? `<button type="button" class="rec-sugg-more-btn" id="btnRecToggleSuggestLimit">${r.suggestLimit === 4 ? `▾ Ver outros ${fullItems.length - 4} (Top ${fullItems.length})` : "▴ Mostrar só Top 4"}</button>`
+    : "";
+
   strip.innerHTML = `
     <div class="rec-sugg-head">
       <span class="rec-sugg-title">${titleText}</span>
-      <span class="rec-sugg-head-right">${limitToggleHtml}${undoBtnHtml}</span>
+      <span class="rec-sugg-head-right">${loadingIndicator}${undoBtnHtml}</span>
     </div>
     <div class="rec-sugg-grid">${chipsHtml}</div>
+    ${moreBtnHtml}
   `;
 
   strip.querySelectorAll("[data-sugg-tid]").forEach(btn => {
@@ -1966,13 +2070,14 @@ function renderRecommenderControls() {
     }).join("");
     emblemsBar.innerHTML = `
       ${embHtml}
-      <button type="button" class="mini-btn" id="btnRecAddEmblem" style="font-size:10px;padding:3px 7px;">＋ Emblema</button>
+      <button type="button" class="mini-btn" id="btnRecAddEmblem">＋ Emblema</button>
     `;
     emblemsBar.querySelectorAll("[data-rm-emblem]").forEach(btn => {
       btn.addEventListener("click", () => {
         const i = Number(btn.dataset.rmEmblem);
+        pushRecommenderHistory("Remover emblema");
         state.recommender.emblemTraits.splice(i, 1);
-        markRecommenderDirty();
+        markRecommenderDirty({ preserveUndo: true });
       });
     });
     const addEmbBtn = document.getElementById("btnRecAddEmblem");
@@ -2065,6 +2170,7 @@ function renderRecommenderControls() {
   const btnSearch = document.getElementById("btnRecSearch");
   const btnCancel = document.getElementById("btnRecCancel");
   btnSearch.disabled = !!validation;
+  btnSearch.classList.toggle("btn-gold", !!r.stale && !r.isSearching);
   btnSearch.textContent = r.isSearching ? "⏳ Calculando…" : (r.stale ? "🔍 Atualizar" : "🔍 Buscar");
   btnCancel.style.display = r.isSearching ? "inline-flex" : "none";
 
@@ -2093,38 +2199,7 @@ function renderRecommenderControls() {
     b.classList.toggle("active", b.dataset.recMode === r.mode);
   });
 
-  const ownedSet = new Set(r.ownedIds);
-  const blockerSet = new Set(getActiveBlockers().map(b => b.hero.id));
-  const heroGrid = document.getElementById("recHeroGrid");
-  let gridHtml = `<div class="mx-corner">ORIGEM<br>×<br>CLASSE</div>`;
-  CLASSES.forEach(c => {
-    gridHtml += `<div class="mx-col-head"><span class="mx-ico">${c.icon}</span><span class="mx-lbl">${c.name}</span></div>`;
-  });
-  ORIGINS.forEach(o => {
-    gridHtml += `<div class="mx-row-head"><span class="mx-ico">${o.icon}</span><span class="mx-lbl">${o.name}</span></div>`;
-    CLASSES.forEach(c => {
-      const troop = TROOPS.find(t => t.origin === o.id && t.cls === c.id);
-      if (!troop) {
-        gridHtml += `<div class="mx-cell empty"></div>`;
-      } else {
-        const isOwned = ownedSet.has(troop.id);
-        const isBlocker = isOwned && blockerSet.has(troop.id);
-        gridHtml += `
-          <button type="button" class="mx-cell filled${isOwned ? " rec-owned" : ""}${isBlocker ? " is-blocker" : ""}" data-rec-tid="${troop.id}" aria-pressed="${isOwned}" title="${isBlocker ? "⚠️ Tropa atrapalhando — toque para vender" : escapeHtml(troop.name)}">
-            <span class="mx-unit-ico">${troop.icon}</span>
-            <span class="mx-unit-name">${troop.short}</span>
-          </button>
-        `;
-      }
-    });
-  });
-  heroGrid.innerHTML = gridHtml;
-
-  heroGrid.querySelectorAll("[data-rec-tid]").forEach(cell => {
-    cell.addEventListener("click", () => {
-      toggleRecommenderHero(cell.dataset.recTid, { fromSuggestion: false });
-    });
-  });
+  renderRecommenderHeroPicker();
 
   document.getElementById("recTraitCount").textContent = traitN;
   document.querySelectorAll("#recTraitMinBar .rec-seg-btn").forEach(b => {
@@ -2161,6 +2236,9 @@ function renderRecommenderResults(opts = {}) {
   const summaryBar = document.getElementById("recSummaryBar");
   const listEl = document.getElementById("recResultsList");
   const loadMoreWrap = document.getElementById("recLoadMoreWrap");
+
+  const globalBonusBar = document.getElementById("recGlobalBonusBar");
+  if (globalBonusBar) globalBonusBar.style.display = "none";
 
   staleBanner.classList.toggle("show", r.stale && !r.isSearching && !!r.lastResult && !recommenderAutoTimer);
   loadingBox.classList.toggle("show", r.isSearching);
@@ -2247,9 +2325,15 @@ function renderRecommenderResults(opts = {}) {
   const slice = res.top.slice(0, r.visibleCount);
   const bonusVec = res.bonusCountsSnapshot || computeRecommenderBonusVector();
   const bonusBadges = res.bonusBadgesSnapshot || getRecommenderBonusBadges();
-  const bonusBadgesHtml = bonusBadges.length
-    ? `<div class="rec-bonus-badges">${bonusBadges.map(b => `<span class="rec-bonus-chip ${b.type}">${escapeHtml(b.label)}</span>`).join("")}</div>`
-    : "";
+  if (globalBonusBar) {
+    if (bonusBadges.length) {
+      globalBonusBar.innerHTML = `<div class="rec-bonus-badges">${bonusBadges.map(b => `<span class="rec-bonus-chip ${b.type}">${escapeHtml(b.label)}</span>`).join("")}</div>`;
+      globalBonusBar.style.display = "block";
+    } else {
+      globalBonusBar.style.display = "none";
+      globalBonusBar.innerHTML = "";
+    }
+  }
 
   listEl.innerHTML = slice.map((item, i) => {
     const rank = i + 1;
@@ -2257,7 +2341,14 @@ function renderRecommenderResults(opts = {}) {
     const missingCount = item.ids.reduce((acc, idx) => acc + (ownedSet.has(TROOPS[idx].id) ? 0 : 1), 0);
     const counts = computeComboTraitCounts(item.ids, bonusVec);
 
-    const heroesHtml = item.ids.map(idx => {
+    const sortedHeroIds = [...item.ids].sort((aIdx, bIdx) => {
+      const aOwned = ownedSet.has(TROOPS[aIdx].id) ? 1 : 0;
+      const bOwned = ownedSet.has(TROOPS[bIdx].id) ? 1 : 0;
+      if (aOwned !== bOwned) return aOwned - bOwned; // Falta primeiro, depois Tenho
+      return 0;
+    });
+
+    const heroesHtml = sortedHeroIds.map(idx => {
       const t = TROOPS[idx];
       const has = ownedSet.has(t.id);
       const isBlk = has && blockerSet.has(t.id);
@@ -2265,8 +2356,8 @@ function renderRecommenderResults(opts = {}) {
       const tagLabel = isBlk ? "💸 Vender" : (has ? "Tenho" : (t.mission ? "🔒 Missão" : "Falta"));
       const pillState = isBlk ? "blocker" : (has ? "owned" : "missing");
       return `
-        <span class="rec-hero-pill ${pillState}${isLockedMission ? " is-mission" : ""}" title="${escapeHtml(t.name)}${isBlk ? " — Atrapalhando melhor score (venda esta peça)" : (t.mission ? " (Desbloqueada via Missão)" : "")}">
-          <span>${t.icon}</span>
+        <span class="rec-hero-pill ${pillState}${isLockedMission ? " is-mission" : ""}">
+          <span aria-hidden="true">${t.icon}</span>
           <span>${escapeHtml(t.short)}</span>
           <span class="rec-hero-tag">${tagLabel}</span>
         </span>
@@ -2275,11 +2366,12 @@ function renderRecommenderResults(opts = {}) {
 
     const presentTraits = [];
     for (let ti = 0; ti < 12; ti++) {
-      if (counts[ti] > 0) {
+      const lv = getTraitLevelInfo(counts[ti]);
+      if (lv >= 2) {
         presentTraits.push({
           meta: REC_ALL_TRAITS[ti],
           count: counts[ti],
-          lv: getTraitLevelInfo(counts[ti])
+          lv
         });
       }
     }
@@ -2288,8 +2380,8 @@ function renderRecommenderResults(opts = {}) {
     const traitsHtml = presentTraits.map(pt => {
       const bAdd = bonusVec[REC_TRAIT_IDX[pt.meta.id]] || 0;
       return `
-        <span class="rec-trait-badge ${pt.lv ? `lv-${pt.lv}` : ""}" title="${bAdd > 0 ? `Inclui +${bAdd} bônus externo (Líder/Dummy/Emblema)` : ""}">
-          ${pt.meta.icon} ${pt.meta.name}${bAdd > 0 ? "⁺" : ""} ${pt.count}${pt.lv ? ` (Nv.${pt.lv})` : ""}
+        <span class="rec-trait-badge lv-${pt.lv}">
+          <span aria-hidden="true">${pt.meta.icon}</span> ${pt.meta.name}${bAdd > 0 ? "⁺" : ""} ${pt.count} (Nv.${pt.lv})
         </span>
       `;
     }).join("");
@@ -2305,12 +2397,11 @@ function renderRecommenderResults(opts = {}) {
             ${missingCount === 0 ? "✓ Time completo" : `Falta${missingCount > 1 ? "m" : ""} ${missingCount}`}
           </span>
         </div>
-        ${bonusBadgesHtml}
         <div class="rec-heroes-grid">${heroesHtml}</div>
         <div class="rec-traits-row">${traitsHtml}</div>
         <div class="comp-actions">
           <button type="button" class="btn btn-primary" data-rec-apply="${i}">⬡ Jogar no Tabuleiro</button>
-          <button type="button" class="btn" data-rec-copy="${i}" title="Copiar combinação">📋 Copiar</button>
+          <button type="button" class="btn" data-rec-copy="${i}" aria-label="Copiar combinação #${rank}">📋 Copiar</button>
         </div>
       </article>
     `;
@@ -2343,12 +2434,129 @@ function renderRecommenderResults(opts = {}) {
   }
 }
 
+function normalizeHeroQuery(str) {
+  return String(str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function renderRecommenderHeroPicker() {
+  const r = state.recommender;
+  const ownedSet = new Set(r.ownedIds);
+  const blockerSet = new Set(getActiveBlockers().map(b => b.hero.id));
+
+  document.querySelectorAll("#recHeroViewBar .rec-seg-btn").forEach(b => {
+    b.classList.toggle("active", b.dataset.recHeroView === r.heroPickerView);
+  });
+
+  const listWrap = document.getElementById("recHeroListWrap");
+  const matrixWrap = document.getElementById("recHeroMatrixWrap");
+  const isList = r.heroPickerView !== "matrix";
+  if (listWrap) listWrap.style.display = isList ? "flex" : "none";
+  if (matrixWrap) matrixWrap.style.display = isList ? "none" : "block";
+
+  if (isList) {
+    const filterWrap = document.getElementById("recHeroOriginFilters");
+    if (filterWrap) {
+      const originChips = [
+        { id: "all", label: "Todas" },
+        ...ORIGINS.map(o => ({ id: o.id, label: `${o.icon} ${o.name}` }))
+      ];
+      filterWrap.innerHTML = originChips.map(ch =>
+        `<button type="button" class="chip${r.heroOriginFilter === ch.id ? " active" : ""}" data-rec-hof="${ch.id}">${ch.label}</button>`
+      ).join("");
+      filterWrap.querySelectorAll("[data-rec-hof]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.recommender.heroOriginFilter = btn.dataset.recHof;
+          renderRecommenderHeroPicker();
+        });
+      });
+    }
+
+    const q = normalizeHeroQuery(r.heroSearch);
+    const quickGrid = document.getElementById("recHeroQuickGrid");
+    if (quickGrid) {
+      const filtered = TROOPS
+        .filter(t => {
+          if (r.heroOriginFilter !== "all" && t.origin !== r.heroOriginFilter) return false;
+          if (!q) return true;
+          const origName = normalizeHeroQuery(TRAIT_MAP[t.origin]?.name);
+          const clsName = normalizeHeroQuery(TRAIT_MAP[t.cls]?.name);
+          return normalizeHeroQuery(t.name).includes(q)
+            || normalizeHeroQuery(t.short).includes(q)
+            || origName.includes(q)
+            || clsName.includes(q);
+        })
+        .sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+
+      if (!filtered.length) {
+        quickGrid.innerHTML = `<div style="grid-column:1/-1;text-align:center;padding:12px;color:var(--text-muted);font-size:12px;">Nenhum herói encontrado.</div>`;
+      } else {
+        quickGrid.innerHTML = filtered.map(t => {
+          const isOwned = ownedSet.has(t.id);
+          const isBlk = isOwned && blockerSet.has(t.id);
+          const mark = isBlk ? "⚠" : (isOwned ? "✓" : (t.mission ? "🔒" : ""));
+          return `
+            <button type="button" class="rec-qhero-btn${isOwned ? " rec-owned" : ""}${isBlk ? " is-blocker" : ""}" data-rec-tid="${t.id}" aria-pressed="${isOwned}" aria-label="${escapeHtml(t.name)}${isOwned ? " (marcado)" : ""}">
+              <span class="rec-qhero-ico" aria-hidden="true">${t.icon}</span>
+              <span class="rec-qhero-name">${escapeHtml(t.name)}</span>
+              ${mark ? `<span class="rec-qhero-mark" aria-hidden="true">${mark}</span>` : ""}
+            </button>
+          `;
+        }).join("");
+        quickGrid.querySelectorAll("[data-rec-tid]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            toggleRecommenderHero(btn.dataset.recTid, { fromSuggestion: false });
+          });
+        });
+      }
+    }
+    return;
+  }
+
+  const heroGrid = document.getElementById("recHeroGrid");
+  if (!heroGrid) return;
+  let gridHtml = `<div class="mx-corner">ORIGEM<br>×<br>CLASSE</div>`;
+  CLASSES.forEach(c => {
+    gridHtml += `<div class="mx-col-head"><span class="mx-ico" aria-hidden="true">${c.icon}</span><span class="mx-lbl">${c.name}</span></div>`;
+  });
+  ORIGINS.forEach(o => {
+    gridHtml += `<div class="mx-row-head"><span class="mx-ico" aria-hidden="true">${o.icon}</span><span class="mx-lbl">${o.name}</span></div>`;
+    CLASSES.forEach(c => {
+      const troop = TROOPS.find(t => t.origin === o.id && t.cls === c.id);
+      if (!troop) {
+        gridHtml += `<div class="mx-cell empty" aria-hidden="true"></div>`;
+      } else {
+        const isOwned = ownedSet.has(troop.id);
+        const isBlocker = isOwned && blockerSet.has(troop.id);
+        gridHtml += `
+          <button type="button" class="mx-cell filled${isOwned ? " rec-owned" : ""}${isBlocker ? " is-blocker" : ""}" data-rec-tid="${troop.id}" aria-pressed="${isOwned}" aria-label="${escapeHtml(troop.name)}${troop.mission ? " (Missão)" : ""}${isBlocker ? " — atrapalhando melhor score" : ""}">
+            ${troop.mission ? `<span class="mx-mission-badge" aria-hidden="true">🔒</span>` : ""}
+            <span class="mx-unit-ico" aria-hidden="true">${troop.icon}</span>
+            <span class="mx-unit-name">${troop.short}</span>
+          </button>
+        `;
+      }
+    });
+  });
+  heroGrid.innerHTML = gridHtml;
+
+  heroGrid.querySelectorAll("[data-rec-tid]").forEach(cell => {
+    cell.addEventListener("click", () => {
+      toggleRecommenderHero(cell.dataset.recTid, { fromSuggestion: false });
+    });
+  });
+}
+
 export function renderRecommender() {
   syncRecommenderCompactShell();
   renderRecommenderControls();
   renderRecommenderResults();
   renderRecommenderSuggestions();
   renderRecommenderCompactUI();
+  updateUndoBtn();
 }
 
 export function initRecommenderEvents() {
@@ -2363,7 +2571,7 @@ export function initRecommenderEvents() {
   document.getElementById("btnRecExitCompact").addEventListener("click", () => {
     setRecommenderCompact(false, true);
   });
-  document.getElementById("btnRecCompactUndo").addEventListener("click", undoLastSuggestionPick);
+  document.getElementById("btnRecCompactUndo").addEventListener("click", undoRecommender);
   document.getElementById("btnRecCompactSearch").addEventListener("click", () => runRecommenderSearch({ auto: false }));
   document.getElementById("btnRecCompactNav").addEventListener("click", (e) => {
     e.stopPropagation();
@@ -2376,49 +2584,113 @@ export function initRecommenderEvents() {
     }
   });
 
+  const scrollTargetIntoView = (el) => {
+    if (!el) return;
+    requestAnimationFrame(() => {
+      try { el.scrollIntoView({ block: "nearest", behavior: "smooth" }); } catch (_) {}
+    });
+  };
+
   document.getElementById("btnRecAccHeroes").addEventListener("click", () => {
-    state.recommender.compactShowHeroes = !state.recommender.compactShowHeroes;
+    const r = state.recommender;
+    const next = !r.compactShowHeroes;
+    r.compactShowHeroes = next;
+    if (next) {
+      r.compactShowContext = false;
+      r.compactShowComps = false;
+      r.compactShowTraits = false;
+    }
     syncRecommenderCompactShell();
     renderRecommenderCompactUI();
+    if (next) scrollTargetIntoView(document.getElementById("recHeroCard"));
   });
   document.getElementById("btnRecAccContext").addEventListener("click", () => {
-    state.recommender.compactShowContext = !state.recommender.compactShowContext;
+    const r = state.recommender;
+    const next = !r.compactShowContext;
+    r.compactShowContext = next;
+    if (next) {
+      r.compactShowHeroes = false;
+      r.compactShowComps = false;
+      r.compactShowTraits = false;
+    }
     syncRecommenderCompactShell();
     renderRecommenderCompactUI();
+    if (next) scrollTargetIntoView(document.querySelector(".rec-context-card"));
   });
   document.getElementById("btnRecAccComps").addEventListener("click", () => {
-    state.recommender.compactShowComps = !state.recommender.compactShowComps;
+    const r = state.recommender;
+    const next = !r.compactShowComps;
+    r.compactShowComps = next;
+    if (next) {
+      r.compactShowHeroes = false;
+      r.compactShowContext = false;
+    } else {
+      r.compactShowTraits = false;
+    }
     syncRecommenderCompactShell();
     renderRecommenderCompactUI();
+    if (next) scrollTargetIntoView(document.querySelector("#tab-recommender .rec-results-col"));
   });
+
+  const btnToggleTraits = document.getElementById("btnRecToggleTraits");
+  if (btnToggleTraits) {
+    btnToggleTraits.addEventListener("click", () => {
+      state.recommender.compactShowTraits = !state.recommender.compactShowTraits;
+      syncRecommenderCompactShell();
+      renderRecommenderCompactUI();
+    });
+  }
+
+  document.querySelectorAll("#recHeroViewBar .rec-seg-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const view = btn.dataset.recHeroView === "matrix" ? "matrix" : "list";
+      if (state.recommender.heroPickerView === view) return;
+      state.recommender.heroPickerView = view;
+      saveRecommenderStorage();
+      renderRecommenderHeroPicker();
+    });
+  });
+
+  const heroSearchInput = document.getElementById("recHeroSearch");
+  if (heroSearchInput) {
+    heroSearchInput.addEventListener("input", debounce((e) => {
+      state.recommender.heroSearch = e.target.value;
+      renderRecommenderHeroPicker();
+    }, 100));
+  }
 
   document.getElementById("btnRecPickRuler").addEventListener("click", () => openPicker("ruler"));
   document.getElementById("btnRecPickModifier").addEventListener("click", () => openPicker("modifier"));
   document.getElementById("btnRecSyncBuilder").addEventListener("click", () => {
+    pushRecommenderHistory("Sincronizar Builder");
     syncBuilderContextToRecommender({ forceSize: true, syncEmblems: true, fromModifierChange: true, alwaysMarkDirty: true });
-    showToast("Contexto do Builder sincronizado no Otimizador!");
+    showToast("Contexto do Builder sincronizado no Otimizador!", "Desfazer", undoRecommender);
   });
 
   document.getElementById("btnRecToggleDummy").addEventListener("click", () => {
+    pushRecommenderHistory("Alternar Dummy");
     state.recommender.dummyEnabled = !state.recommender.dummyEnabled;
-    markRecommenderDirty();
+    markRecommenderDirty({ preserveUndo: true });
   });
   document.getElementById("selRecDummyOrigin").addEventListener("change", (e) => {
+    pushRecommenderHistory("Mudar origem Dummy");
     state.recommender.dummyOrigin = e.target.value;
-    if (state.recommender.dummyEnabled) markRecommenderDirty();
+    if (state.recommender.dummyEnabled) markRecommenderDirty({ preserveUndo: true });
   });
   document.getElementById("selRecDummyClass").addEventListener("change", (e) => {
+    pushRecommenderHistory("Mudar classe Dummy");
     state.recommender.dummyClass = e.target.value;
-    if (state.recommender.dummyEnabled) markRecommenderDirty();
+    if (state.recommender.dummyEnabled) markRecommenderDirty({ preserveUndo: true });
   });
 
-  document.querySelectorAll("#recSizeBar .subtab-btn, #recCompactSizeBar .rec-csz-btn").forEach(btn => {
+  document.querySelectorAll("#recSizeBar .subtab-btn").forEach(btn => {
     btn.addEventListener("click", () => {
       const sz = Number(btn.dataset.recSize);
       if (state.recommender.teamSize === sz) return;
+      pushRecommenderHistory(`Tamanho ${sz}`);
       state.recommender.teamSize = sz;
       state.recommender.teamSizeManual = true;
-      markRecommenderDirty();
+      markRecommenderDirty({ preserveUndo: true });
     });
   });
 
@@ -2426,8 +2698,9 @@ export function initRecommenderEvents() {
     btn.addEventListener("click", () => {
       const mode = btn.dataset.recMode;
       if (state.recommender.mode === mode) return;
+      pushRecommenderHistory(`Modo ${mode}`);
       state.recommender.mode = mode;
-      markRecommenderDirty();
+      markRecommenderDirty({ preserveUndo: true });
     });
   });
 
@@ -2435,8 +2708,9 @@ export function initRecommenderEvents() {
     btn.addEventListener("click", () => {
       const val = Number(btn.dataset.recMin);
       if (state.recommender.traitMin === val) return;
+      pushRecommenderHistory(`Nível ${val}+`);
       state.recommender.traitMin = val;
-      markRecommenderDirty();
+      markRecommenderDirty({ preserveUndo: true });
     });
   });
 
@@ -2444,21 +2718,26 @@ export function initRecommenderEvents() {
     btn.addEventListener("click", () => {
       const val = btn.dataset.recLogic;
       if (state.recommender.traitLogic === val) return;
+      pushRecommenderHistory(`Lógica ${val}`);
       state.recommender.traitLogic = val;
-      markRecommenderDirty();
+      markRecommenderDirty({ preserveUndo: true });
     });
   });
 
   document.getElementById("btnRecClearHeroes").addEventListener("click", () => {
     if (!state.recommender.ownedIds.length) return;
+    pushRecommenderHistory("Limpar heróis");
     state.recommender.ownedIds = [];
-    markRecommenderDirty();
+    markRecommenderDirty({ preserveUndo: true });
+    showToast("Heróis limpos.", "Desfazer", undoRecommender);
   });
 
   document.getElementById("btnRecClearTraits").addEventListener("click", () => {
     if (!state.recommender.desiredTraits.length) return;
+    pushRecommenderHistory("Limpar atributos");
     state.recommender.desiredTraits = [];
-    markRecommenderDirty();
+    markRecommenderDirty({ preserveUndo: true });
+    showToast("Atributos limpos.", "Desfazer", undoRecommender);
   });
 
   document.getElementById("btnRecSearch").addEventListener("click", () => runRecommenderSearch({ auto: false }));

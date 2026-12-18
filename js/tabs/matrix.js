@@ -24,14 +24,16 @@ export function renderMatrix() {
     CLASSES.forEach(c => {
       const troop = TROOPS.find(t => t.origin === o.id && t.cls === c.id);
       if (!troop) {
-        html += `<div class="mx-cell empty"></div>`;
+        html += `<div class="mx-cell empty" aria-hidden="true"></div>`;
       } else {
         const onBoard = onBoardSet.has(troop.id);
+        const aria = `${troop.name} (${o.name} / ${c.name})${troop.mission ? " — Missão" : ""}${onBoard ? " — no tabuleiro" : ""}`;
         html += `
-          <div class="mx-cell filled${troop.mission ? " mission" : ""}${onBoard ? " on-board" : ""}" data-mx-tid="${troop.id}">
-            <span class="mx-unit-ico">${troop.icon}</span>
+          <button type="button" class="mx-cell filled${troop.mission ? " mission" : ""}${onBoard ? " on-board" : ""}" data-mx-tid="${troop.id}" aria-label="${aria}">
+            ${troop.mission ? `<span class="mx-mission-badge" aria-hidden="true">🔒</span>` : ""}
+            <span class="mx-unit-ico" aria-hidden="true">${troop.icon}</span>
             <span class="mx-unit-name">${troop.name}</span>
-          </div>
+          </button>
         `;
       }
     });

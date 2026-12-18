@@ -16,6 +16,7 @@ import { showToast } from "./utils.js";
    10. UNIVERSAL PICKER MODAL (RULER / MODIFIER / EQUIPMENT)
 ========================================================= */
 let deps = {};
+let lastFocusedEl = null;
 
 const pickerModal = document.getElementById("pickerModal");
 const pickerTitle = document.getElementById("pickerTitle");
@@ -34,6 +35,7 @@ export function initPicker(injectedDeps) {
 }
 
 export function openPicker(mode) {
+  lastFocusedEl = document.activeElement;
   state.pickerMode = mode;
   state.pickerFilter = "all";
   state.pickerSearch = "";
@@ -58,11 +60,16 @@ export function openPicker(mode) {
 
   renderPickerContent();
   pickerModal.classList.add("show");
+  setTimeout(() => { try { pickerSearch.focus(); } catch (_) {} }, 20);
 }
 
 export function closePicker() {
   pickerModal.classList.remove("show");
   state.pickerMode = null;
+  if (lastFocusedEl && typeof lastFocusedEl.focus === "function") {
+    try { lastFocusedEl.focus(); } catch (_) {}
+  }
+  lastFocusedEl = null;
 }
 
 export function renderPickerContent() {
@@ -216,8 +223,9 @@ export function renderPickerContent() {
         deps.setUnitEquip(state.selectedKey, val);
         showToast(val ? `Equipado: ${EQUIP_MAP[val].name}` : "Equipamento removido.");
       } else if (mode === "rec_emblem" && val && TRAIT_MAP[val]) {
+        if (deps.pushRecommenderHistory) deps.pushRecommenderHistory("Adicionar emblema");
         state.recommender.emblemTraits.push(val);
-        deps.markRecommenderDirty();
+        deps.markRecommenderDirty({ preserveUndo: true });
         showToast(`Emblema +1 ${TRAIT_MAP[val].name} adicionado ao Otimizador!`);
       }
       closePicker();

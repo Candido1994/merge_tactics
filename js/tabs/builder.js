@@ -162,7 +162,7 @@ export function renderBoard(dragHoverKey = null, dragSourceKey = null) {
   const lblFront = document.createElementNS(svgNS, "text");
   lblFront.setAttribute("x", "16");
   lblFront.setAttribute("y", "24");
-  lblFront.setAttribute("fill", "rgba(147, 197, 253, 0.55)");
+  lblFront.setAttribute("fill", "rgba(191, 219, 254, 0.85)");
   lblFront.setAttribute("font-size", "8.5");
   lblFront.setAttribute("font-weight", "800");
   lblFront.setAttribute("letter-spacing", "1");
@@ -172,7 +172,7 @@ export function renderBoard(dragHoverKey = null, dragSourceKey = null) {
   const lblBack = document.createElementNS(svgNS, "text");
   lblBack.setAttribute("x", "16");
   lblBack.setAttribute("y", "221");
-  lblBack.setAttribute("fill", "rgba(216, 180, 254, 0.55)");
+  lblBack.setAttribute("fill", "rgba(233, 213, 255, 0.85)");
   lblBack.setAttribute("font-size", "8.5");
   lblBack.setAttribute("font-weight", "800");
   lblBack.setAttribute("letter-spacing", "1");
@@ -190,6 +190,11 @@ export function renderBoard(dragHoverKey = null, dragSourceKey = null) {
 
     const g = document.createElementNS(svgNS, "g");
     g.setAttribute("class", `hex-cell${isSelected ? " hex-selected" : ""}`);
+    g.setAttribute("role", "button");
+    g.setAttribute("tabindex", "0");
+    g.setAttribute("aria-label", troop
+      ? `${troop.name} ${unit.stars || 1} estrela(s), linha ${cell.r + 1} coluna ${cell.c + 1}`
+      : `Casa vazia, linha ${cell.r + 1} coluna ${cell.c + 1}`);
     g.dataset.key = cell.key;
 
     let fill = cell.r < 2 ? "#182442" : "#151e38";
@@ -464,10 +469,11 @@ export function renderSynergies() {
   }
   strip.innerHTML = syns.map(s => {
     const nextBp = s.count >= 4 ? 6 : (s.count >= 2 ? 4 : 2);
+    const lvLabel = s.count >= 6 ? " • Nv.6" : (s.count >= 4 ? " • Nv.4" : (s.count >= 2 ? " • Nv.2" : ""));
     return `
-      <button class="syn-pill tier-${s.tier}" data-filter-trait="${s.id}" title="${s.desc}">
-        <span>${s.icon}</span>
-        <span>${s.name}${s.hasBonus ? "⁺" : ""}</span>
+      <button type="button" class="syn-pill tier-${s.tier}" data-filter-trait="${s.id}" title="${s.desc}">
+        <span aria-hidden="true">${s.icon}</span>
+        <span>${s.name}${s.hasBonus ? "⁺" : ""}${lvLabel}</span>
         <span class="syn-count">${s.count}/${nextBp}</span>
       </button>
     `;
@@ -505,7 +511,7 @@ export function renderContextBars() {
     eqBtn.className = "equip-slot-btn" + (eq ? ` equipped tier-${eq.tier}` : "");
     document.getElementById("selEquipIcon").textContent = eq ? eq.icon : "🎒";
     document.getElementById("selEquipLabel").textContent = eq
-      ? `${eq.name}${eq.traitGrant ? ` (+1 ${TRAIT_MAP[eq.traitGrant].name})` : ""}`
+      ? `T${eq.tier} • ${eq.name}${eq.traitGrant ? ` (+1 ${TRAIT_MAP[eq.traitGrant].name})` : ""}`
       : "Equipar item ou Emblema de Atributo...";
     unEqBtn.style.display = eq ? "inline-flex" : "none";
 
@@ -647,6 +653,14 @@ export function renderCatalog() {
 
 export function initBuilder(injectedDeps) {
   deps = injectedDeps || {};
+
+  hexBoardSvg.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const g = e.target.closest(".hex-cell");
+    if (!g) return;
+    e.preventDefault();
+    handleBoardTap(g.dataset.key);
+  });
 
   hexBoardSvg.addEventListener("pointerdown", (e) => {
     const g = e.target.closest(".hex-cell");

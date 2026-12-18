@@ -42,18 +42,10 @@ body {
   transition: transform 0.15s var(--ease-out), border-color 0.15s, box-shadow 0.15s;
 }
 
-/* Chips, pílulas e botões: alvo de toque maior e estado ativo mais claro */
-.chip { min-height: 28px; }
-
+/* Chips, pílulas e botões: estado ativo claro */
 .chip.active {
   box-shadow: 0 0 0 3px var(--gold-soft);
 }
-
-.syn-pill { min-height: 26px; }
-
-.mini-btn { min-height: 26px; }
-
-.btn { min-height: 34px; }
 
 .btn:active, .mini-btn:active, .chip:active, .syn-pill:active, .star-btn:active {
   transform: scale(0.96);
@@ -82,19 +74,17 @@ body {
 
 @media (max-width: 1023px) {
   .bottom-nav {
-    background: rgba(9, 14, 29, 0.92);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    box-shadow: 0 -1px 0 var(--border), 0 -10px 24px rgba(0, 0, 0, 0.35);
+    background: #0b1124;
+    box-shadow: 0 -1px 0 var(--border), 0 -10px 24px rgba(0, 0, 0, 0.45);
   }
 }
 
 /* Troca de aba: entrada curta, resposta direta ao toque */
-.tab-panel.active { animation: tabIn 0.2s var(--ease-out); }
+.tab-panel.active { animation: tabIn 0.12s var(--ease-out); }
 
 @keyframes tabIn {
-  from { opacity: 0; transform: translateY(6px); }
-  to { opacity: 1; transform: none; }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 /* Janela modal: alça de arraste no celular, vidro no fundo */
@@ -122,13 +112,9 @@ body {
 
 /* Aviso (toast) */
 .toast {
-  background: rgba(30, 41, 59, 0.96);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: #1e293b;
   border-radius: 14px;
 }
-
-.toast-action { min-height: 26px; }
 
 /* Barras de rolagem discretas */
 .app-main, .modal-sheet {

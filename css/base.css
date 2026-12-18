@@ -4,11 +4,11 @@
   --bg-surface: #131b31;
   --bg-surface-2: #1a2542;
   --bg-surface-3: #223056;
-  --border: rgba(148, 163, 184, 0.16);
-  --border-strong: rgba(148, 163, 184, 0.3);
+  --border: rgba(148, 163, 184, 0.34);
+  --border-strong: rgba(148, 163, 184, 0.54);
   --text-primary: #f8fafc;
-  --text-secondary: #94a3b8;
-  --text-muted: #7b8aa6;
+  --text-secondary: #b0bfd4;
+  --text-muted: #9aa9c2;
   --gold: #f5b82e;
   --gold-soft: rgba(245, 184, 46, 0.18);
   --gold-glow: rgba(245, 184, 46, 0.55);
@@ -34,13 +34,23 @@
 * {
   box-sizing: border-box;
   -webkit-tap-highlight-color: transparent;
+}
+
+button, .hex-cell, .troop-card, .mx-cell, .nav-btn {
   user-select: none;
   -webkit-user-select: none;
 }
 
-input {
-  user-select: text;
-  -webkit-user-select: text;
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 html, body {

@@ -15,8 +15,12 @@ export const STORAGE_KEY_BOARD = "mt_s12_board_v1";
 export const STORAGE_KEY_META_SETUP = "mt_s12_setup_v2";
 export const STORAGE_KEY_RECOMMENDER = "mt_s12_recommender_v1";
 
+export function isCompactViewport() {
+  return window.matchMedia("(max-height: 560px), (max-width: 340px)").matches;
+}
+
 export const state = {
-  activeTab: "builder",
+  activeTab: "recommender",
   rulerId: "rei_barbaro",
   modifierId: null,
   board: {},             // key "r-c" -> { id, stars, equip }
@@ -51,13 +55,18 @@ export const state = {
     suggResult: null,
     localSuggestions: null,
     lastDisplayedSuggestions: null,
-    undoPick: null,
+    undoStack: [],
     compact: false,
-    compactManual: false,
-    suggestLimit: 8,      // 4 | 8 (modo compacto)
+    compactOverride: null,
+    suggestLimit: 4,      // 4 | 8 (modo compacto)
     compactShowHeroes: false,
     compactShowContext: false,
-    compactShowComps: false
+    compactShowComps: false,
+    compactShowTraits: false,
+    heroPickerView: "list", // "list" | "matrix"
+    heroSearch: "",
+    heroOriginFilter: "all",
+    showAllBlockers: false
   }
 };
 
@@ -117,11 +126,15 @@ export function teamCap() {
 }
 
 export function updateUndoBtn() {
-  document.getElementById("btnUndo").disabled = state.history.length === 0;
+  const btn = document.getElementById("btnUndo");
+  if (!btn) return;
+  const canUndo = state.activeTab === "recommender"
+    ? state.recommender.undoStack.length > 0
+    : state.history.length > 0;
+  btn.disabled = !canUndo;
 }
 
 export function loadRecommenderStorage() {
-  let hasSavedCompact = false;
   try {
     const raw = localStorage.getItem(STORAGE_KEY_RECOMMENDER);
     if (raw) {
@@ -146,19 +159,13 @@ export function loadRecommenderStorage() {
         if (p.traitMin === 2 || p.traitMin === 4) rec.traitMin = p.traitMin;
         if (p.traitLogic === "AND" || p.traitLogic === "OR") rec.traitLogic = p.traitLogic;
         if (p.suggestLimit === 4 || p.suggestLimit === 8) rec.suggestLimit = p.suggestLimit;
-        if (typeof p.compact === "boolean") {
-          rec.compact = p.compact;
-          rec.compactManual = true;
-          hasSavedCompact = true;
-        }
+        if (p.heroPickerView === "list" || p.heroPickerView === "matrix") rec.heroPickerView = p.heroPickerView;
       }
     }
   } catch (_) {}
 
-  if (!hasSavedCompact) {
-    state.recommender.compact = window.matchMedia("(max-height: 560px)").matches;
-    state.recommender.compactManual = false;
-  }
+  state.recommender.compact = isCompactViewport();
+  state.recommender.compactOverride = null;
 }
 
 export function saveRecommenderStorage() {
@@ -176,9 +183,9 @@ export function saveRecommenderStorage() {
       dummyEnabled: r.dummyEnabled,
       dummyOrigin: r.dummyOrigin,
       dummyClass: r.dummyClass,
-      suggestLimit: r.suggestLimit
+      suggestLimit: r.suggestLimit,
+      heroPickerView: r.heroPickerView
     };
-    if (r.compactManual) payload.compact = r.compact;
     localStorage.setItem(STORAGE_KEY_RECOMMENDER, JSON.stringify(payload));
   } catch (_) {}
 }
