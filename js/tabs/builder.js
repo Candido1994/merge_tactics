@@ -93,9 +93,18 @@ export function setUnitStars(key, stars) {
 }
 
 export function setUnitEquip(key, equipId) {
-  if (!state.board[key]) return;
+  const unit = state.board[key];
+  if (!unit) return;
+  if (equipId && EQUIP_MAP[equipId]) {
+    const eq = EQUIP_MAP[equipId];
+    const troop = TROOP_MAP[unit.id];
+    if (troop && eq.tier === 2 && eq.traitGrant && (troop.origin === eq.traitGrant || troop.cls === eq.traitGrant)) {
+      showToast(`${troop.name} já possui ${TRAIT_MAP[eq.traitGrant].name}.`);
+      return;
+    }
+  }
   pushHistory();
-  state.board[key].equip = equipId || null;
+  unit.equip = equipId || null;
   saveBoardStorage();
   deps.renderAll();
 }

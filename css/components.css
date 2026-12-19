@@ -322,6 +322,12 @@
   border-color: var(--gold);
   background: rgba(245, 184, 46, 0.14);
 }
+.picker-item.is-disabled,
+.picker-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  filter: grayscale(0.4);
+}
 
 .pi-ico {
   width: 32px;

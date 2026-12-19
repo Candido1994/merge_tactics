@@ -135,6 +135,7 @@ export function renderPickerContent() {
     pickerChips.innerHTML = chips.map(ch => `<button class="chip${state.pickerFilter === ch.id ? " active" : ""}" data-pf="${ch.id}">${ch.label}</button>`).join("");
 
     const currentEq = (state.selectedKey && state.board[state.selectedKey]) ? state.board[state.selectedKey].equip : null;
+    const selectedTroop = (state.selectedKey && state.board[state.selectedKey]) ? TROOP_MAP[state.board[state.selectedKey].id] : null;
     const items = EQUIPMENT.filter(eq => {
       if (state.pickerFilter !== "all" && String(eq.tier) !== state.pickerFilter) return false;
       if (q && !`${eq.name} ${eq.desc}`.toLowerCase().includes(q)) return false;
@@ -146,15 +147,23 @@ export function renderPickerContent() {
         <div class="pi-ico">🚫</div>
         <div class="pi-main"><div class="pi-name">Remover Equipamento</div><div class="pi-desc">Deixar tropa sem item equipado.</div></div>
       </button>
-      ${items.map(eq => `
-        <button type="button" class="picker-item${currentEq === eq.id ? " selected" : ""}" data-pick-val="${eq.id}">
-          <div class="pi-ico">${eq.icon}</div>
-          <div class="pi-main">
-            <div class="pi-name">${eq.name} <span class="style-tag">T${eq.tier}</span> ${eq.badge ? `<span class="pill-chg">${eq.badge}</span>` : ""}</div>
-            <div class="pi-desc">${eq.desc}</div>
-          </div>
-        </button>
-      `).join("")}
+      ${items.map(eq => {
+        const isIncompatible = Boolean(
+          selectedTroop &&
+          eq.tier === 2 &&
+          eq.traitGrant &&
+          (selectedTroop.origin === eq.traitGrant || selectedTroop.cls === eq.traitGrant)
+        );
+        return `
+          <button type="button" class="picker-item${currentEq === eq.id ? " selected" : ""}${isIncompatible ? " is-disabled" : ""}" data-pick-val="${eq.id}"${isIncompatible ? " disabled" : ""}>
+            <div class="pi-ico">${eq.icon}</div>
+            <div class="pi-main">
+              <div class="pi-name">${eq.name} <span class="style-tag">T${eq.tier}</span> ${eq.badge ? `<span class="pill-chg">${eq.badge}</span>` : ""} ${isIncompatible ? `<span class="style-tag" style="color:#fca5a5;">Já possui</span>` : ""}</div>
+              <div class="pi-desc">${eq.desc}</div>
+            </div>
+          </button>
+        `;
+      }).join("")}
     `;
   } else if (mode === "rec_emblem") {
     const originIds = new Set(ORIGINS.map(o => o.id));
@@ -214,15 +223,27 @@ export function renderPickerContent() {
     btn.addEventListener("click", () => {
       const val = btn.dataset.pickVal || null;
       if (mode === "ruler") {
+        if (state.activeTab === "recommender" && deps.pushRecommenderHistory) {
+          deps.pushRecommenderHistory("Trocar Líder");
+        }
         deps.setRuler(val);
         showToast(val ? `Líder: ${RULER_MAP[val].name}` : "Líder removido.");
       } else if (mode === "modifier") {
+        if (state.activeTab === "recommender" && deps.pushRecommenderHistory) {
+          deps.pushRecommenderHistory("Trocar Modificador");
+        }
         deps.setModifier(val);
         showToast(val ? `Modificador: ${MODIFIER_MAP[val].name}` : "Modificador removido.");
       } else if (mode === "equipment" && state.selectedKey) {
         deps.setUnitEquip(state.selectedKey, val);
-        showToast(val ? `Equipado: ${EQUIP_MAP[val].name}` : "Equipamento removido.");
+        if (val) showToast(`Equipado: ${EQUIP_MAP[val].name}`);
+        else showToast("Equipamento removido.");
       } else if (mode === "rec_emblem" && val && TRAIT_MAP[val]) {
+        if (state.recommender.emblemTraits.length >= state.recommender.teamSize) {
+          showToast(`Limite de ${state.recommender.teamSize} emblema(s) (1 por herói em campo).`);
+          closePicker();
+          return;
+        }
         if (deps.pushRecommenderHistory) deps.pushRecommenderHistory("Adicionar emblema");
         state.recommender.emblemTraits.push(val);
         deps.markRecommenderDirty({ preserveUndo: true });

@@ -12,18 +12,22 @@ import { state } from "./state.js";
 /* =========================================================
    4. SYNERGY CALCULATION (TROOPS + RULER BONUS + EMBLEMS)
 ========================================================= */
-export function computeSynergies(boardObj, rulerId = null) {
+export function computeSynergies(boardObj, rulerId = null, extraTraits = null) {
   const uniqueIds = new Set();
   const counts = {};
   const sources = {};
 
   Object.values(boardObj).forEach(u => {
-    if (u && TROOP_MAP[u.id]) {
+    const troop = u && TROOP_MAP[u.id] ? TROOP_MAP[u.id] : null;
+    if (troop) {
       uniqueIds.add(u.id);
       if (u.equip && EQUIP_MAP[u.equip] && EQUIP_MAP[u.equip].traitGrant) {
         const grant = EQUIP_MAP[u.equip].traitGrant;
-        counts[grant] = (counts[grant] || 0) + 1;
-        sources[grant] = (sources[grant] || 0) + 1;
+        // Emblema só pode ser equipado em herói que ainda não possui esse atributo
+        if (grant !== troop.origin && grant !== troop.cls) {
+          counts[grant] = (counts[grant] || 0) + 1;
+          sources[grant] = (sources[grant] || 0) + 1;
+        }
       }
     }
   });
@@ -38,6 +42,15 @@ export function computeSynergies(boardObj, rulerId = null) {
     const rb = RULER_MAP[rulerId].traitBonus;
     counts[rb] = (counts[rb] || 0) + 1;
     sources[rb] = (sources[rb] || 0) + 1;
+  }
+
+  if (Array.isArray(extraTraits)) {
+    extraTraits.forEach(tid => {
+      if (tid && TRAIT_MAP[tid]) {
+        counts[tid] = (counts[tid] || 0) + 1;
+        sources[tid] = (sources[tid] || 0) + 1;
+      }
+    });
   }
 
   const list = Object.entries(counts).map(([traitId, count]) => {
@@ -82,10 +95,10 @@ export function boardToUnitsArray(boardObj) {
 /* =========================================================
    11. CLIPBOARD, TOAST & HELPERS
 ========================================================= */
-export function copyBuildText(boardObj, title = "Minha Build S12", rulerId = state.rulerId, modifierId = state.modifierId) {
+export function copyBuildText(boardObj, title = "Minha Build S12", rulerId = state.rulerId, modifierId = state.modifierId, extraTraits = null) {
   const units = boardToUnitsArray(boardObj);
   if (!units.length) { showToast("Tabuleiro vazio para copiar."); return; }
-  const syns = computeSynergies(boardObj, rulerId).filter(s => s.tier !== "none");
+  const syns = computeSynergies(boardObj, rulerId, extraTraits).filter(s => s.tier !== "none");
   const ruler = rulerId ? RULER_MAP[rulerId] : null;
   const mod = modifierId ? MODIFIER_MAP[modifierId] : null;
 
@@ -144,9 +157,14 @@ export function showToast(message, actionLabel = null, actionCb = null) {
     toastBtn.onclick = null;
   }
 
+  toastEl.onclick = (e) => {
+    if (e.target !== toastBtn) toastEl.classList.remove("show");
+  };
   toastEl.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastEl.classList.remove("show"), hasAction ? 6000 : 3500);
+  const isCompact = Boolean(document.querySelector(".app-shell.rec-compact-active"));
+  const duration = isCompact ? (hasAction ? 4000 : 2500) : (hasAction ? 6000 : 3500);
+  toastTimer = setTimeout(() => toastEl.classList.remove("show"), duration);
 }
 
 export function escapeHtml(str) {
