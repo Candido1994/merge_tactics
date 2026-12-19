@@ -179,9 +179,10 @@
               <!-- Barra fina 1 linha do modo compacto -->
               <div class="rec-compact-bar">
                 <button type="button" class="rec-cbar-btn" id="btnRecCompactNav" aria-label="Abrir navegação" aria-expanded="false" title="Trocar aba">☰</button>
-                <span class="rec-compact-info" id="recCompactInfo">Score — • 0/6</span>
+                <span class="rec-compact-info" id="recCompactInfo">Score — • 0/7</span>
                 <div class="rec-compact-actions">
                   <button type="button" class="rec-cbar-btn rec-sugg-undo" id="btnRecCompactSearch" style="display:none;" aria-label="Calcular recomendações" title="Atualizar resultados">🔍</button>
+                  <button type="button" class="rec-cbar-btn rec-new-match-btn" id="btnRecCompactNewMatch" aria-label="Nova partida" title="Nova partida (mantém o Líder)">⟲</button>
                   <button type="button" class="rec-cbar-btn rec-sugg-undo" id="btnRecCompactUndo" aria-label="Desfazer última ação" title="Desfazer" disabled>↩</button>
                   <button type="button" class="rec-cbar-btn rec-compact-exit-btn" id="btnRecExitCompact" aria-label="Voltar ao modo normal" title="Voltar ao modo normal">⤡</button>
                 </div>
@@ -189,10 +190,11 @@
 
               <div class="rec-sticky-bar" id="recStickyBar">
                 <div class="rec-sticky-summary">
-                  <span class="rec-sticky-title" id="recFilterSummaryTitle">Time 6 • Sem filtros</span>
+                  <span class="rec-sticky-title" id="recFilterSummaryTitle">Time 7 • Todos os 29</span>
                   <span class="rec-sticky-meta" id="recFilterSummaryMeta">Modo obrigatório • Todos os 29 heróis</span>
                 </div>
                 <div class="rec-sticky-actions">
+                  <button type="button" class="mini-btn rec-new-match-btn" id="btnRecNewMatch" title="Nova partida (mantém o Líder)">⟲ Nova</button>
                   <button type="button" class="btn btn-danger" id="btnRecCancel" style="display:none;padding:7px 9px;">Cancelar</button>
                   <button type="button" class="btn btn-gold" id="btnRecSearch" style="padding:7px 12px;">🔍 Buscar</button>
                 </div>
@@ -203,18 +205,21 @@
             <!-- Linha compacta: Meus heróis marcados -->
             <div class="rec-compact-owned is-empty" id="recCompactOwned" aria-label="Meus heróis marcados"></div>
 
+            <!-- Sinergias atuais dos heróis marcados + bônus -->
+            <div class="rec-current-synergies is-empty" id="recCurrentSynergies" aria-label="Sinergias atuais do seu time"></div>
+
+            <!-- Alerta de tropa(s) atrapalhando o melhor score -->
+            <div class="rec-blocker-banner" id="recBlockerBanner" role="status" aria-live="polite"></div>
+
             <!-- Botões acordeão do modo compacto -->
             <div class="rec-compact-acc-bar">
               <button type="button" class="mini-btn rec-acc-btn" id="btnRecAccHeroes" aria-expanded="false">＋ Heróis</button>
-              <button type="button" class="mini-btn rec-acc-btn" id="btnRecAccContext" aria-expanded="false">⚙ T6</button>
+              <button type="button" class="mini-btn rec-acc-btn" id="btnRecAccContext" aria-expanded="false">⚙ T7</button>
               <button type="button" class="mini-btn rec-acc-btn" id="btnRecAccComps" aria-expanded="false">📋 Comps</button>
             </div>
 
             <!-- Alerta de conflito / validação -->
             <div class="rec-alert" id="recValidationAlert" role="alert"></div>
-
-            <!-- Alerta de tropa(s) atrapalhando o melhor score -->
-            <div class="rec-blocker-banner" id="recBlockerBanner" role="status" aria-live="polite"></div>
 
             <!-- Contexto da Partida: Líder, Modificador, Emblemas e Boneco (Dummy) -->
             <div class="rec-context-card">
@@ -225,11 +230,11 @@
 
               <div class="rec-ctx-grid">
                 <button type="button" class="rec-ctx-btn" id="btnRecPickRuler">
-                  <div class="rec-ctx-ico" id="recRulerIco">👑</div>
+                  <div class="rec-ctx-ico" id="recRulerIco">🐉</div>
                   <div class="rec-ctx-info">
                     <span class="rec-ctx-lbl">Líder Ativo</span>
-                    <span class="rec-ctx-val" id="recRulerName">Rei Bárbaro</span>
-                    <span class="rec-ctx-sub" id="recRulerBonus">+1 Clã</span>
+                    <span class="rec-ctx-val" id="recRulerName">Dragão de Elixir</span>
+                    <span class="rec-ctx-sub" id="recRulerBonus">+1 Equipe • +1 Elixir/rod.</span>
                   </div>
                 </button>
 
@@ -260,19 +265,22 @@
                   Não ocupa vaga no time e soma +1 Origem e +1 Classe (Missão / Boneco de Atributo).
                 </div>
               </div>
+
+              <!-- Tropas de Missão desbloqueadas nesta partida -->
+              <div class="rec-missions-box" id="recMissionsBox"></div>
             </div>
 
             <!-- 1. Tamanho do time -->
             <div class="rec-card" id="recSizeCard">
               <div class="rec-block-head">
                 <span class="rec-block-title">1. Tamanho do time</span>
-                <span class="style-tag" id="recSizeBadge">6 heróis em campo</span>
+                <span class="style-tag" id="recSizeBadge">7 heróis em campo</span>
               </div>
               <div id="recSizeAutoNote" class="rec-size-auto-note" style="display:none;"></div>
               <div class="subtab-bar" id="recSizeBar" style="margin-bottom:0;">
                 <button type="button" class="subtab-btn" data-rec-size="5">5 heróis</button>
-                <button type="button" class="subtab-btn active" data-rec-size="6">6 heróis</button>
-                <button type="button" class="subtab-btn" data-rec-size="7">7 heróis</button>
+                <button type="button" class="subtab-btn" data-rec-size="6">6 heróis</button>
+                <button type="button" class="subtab-btn active" data-rec-size="7">7 heróis</button>
                 <button type="button" class="subtab-btn" data-rec-size="8">8 heróis</button>
               </div>
             </div>
@@ -281,7 +289,10 @@
             <div class="rec-card" id="recHeroCard">
               <div class="rec-block-head">
                 <span class="rec-block-title">2. Meus heróis <span class="pill-s12" id="recOwnedCount">0 marcados</span></span>
-                <button type="button" class="mini-btn danger" id="btnRecClearHeroes">Limpar</button>
+                <span style="display:inline-flex;gap:6px;align-items:center;">
+                  <button type="button" class="mini-btn rec-close-heroes-btn" id="btnRecCloseHeroes">✓ Fechar</button>
+                  <button type="button" class="mini-btn danger" id="btnRecClearHeroes">Limpar</button>
+                </span>
               </div>
 
               <div class="rec-seg-2" id="recModeBar">
@@ -297,6 +308,7 @@
               <div class="rec-hero-list-wrap" id="recHeroListWrap">
                 <input type="search" class="search-input" id="recHeroSearch" placeholder="Buscar herói..." aria-label="Buscar herói por nome" />
                 <div class="filter-chips" id="recHeroOriginFilters"></div>
+                <div class="filter-chips" id="recHeroClassFilters"></div>
                 <div class="rec-hero-quick-grid" id="recHeroQuickGrid"></div>
               </div>
 

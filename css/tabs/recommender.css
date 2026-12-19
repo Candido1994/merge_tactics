@@ -427,10 +427,61 @@
 .rec-sugg-traits {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   font-size: 11px;
   line-height: 1;
   flex-shrink: 0;
+}
+.rec-sugg-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 1px 4px;
+  border-radius: 5px;
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.rec-sugg-tag.is-lv4 {
+  background: rgba(245, 184, 46, 0.28);
+  color: #fef08a;
+  border: 1px solid rgba(245, 184, 46, 0.55);
+}
+.rec-sugg-tag.is-lv2 {
+  background: rgba(34, 197, 94, 0.24);
+  color: #bbf7d0;
+  border: 1px solid rgba(34, 197, 94, 0.5);
+}
+.rec-sugg-tag.is-near {
+  background: rgba(251, 146, 60, 0.22);
+  color: #fed7aa;
+  border: 1px solid rgba(251, 146, 60, 0.45);
+}
+.rec-sugg-chip.is-pinned-chip {
+  border-color: rgba(56, 189, 248, 0.72);
+  background: linear-gradient(180deg, #152b44 0%, #141f38 100%);
+}
+.rec-sugg-chip.is-stale-chip,
+.rec-sugg-chip:disabled:not(.just-tapped) {
+  opacity: 0.62;
+  cursor: wait;
+}
+.rec-sugg-ctrl {
+  min-height: 28px;
+  padding: 3px 7px;
+  font-size: 11px;
+  border-color: rgba(148, 163, 184, 0.45);
+}
+.rec-pin-better-btn {
+  min-height: 28px;
+  padding: 3px 7px;
+  font-size: 11px;
+  border-color: rgba(245, 184, 46, 0.75);
+  color: #fef08a;
+  background: rgba(245, 184, 46, 0.18);
 }
 .rec-sugg-more-btn {
   width: 100%;
@@ -478,10 +529,128 @@
   background: rgba(245, 184, 46, 0.14);
 }
 .rec-compact-bar,
-.rec-compact-owned,
 .rec-compact-acc-bar,
-.rec-compact-traits-bar {
+.rec-compact-traits-bar,
+.rec-close-heroes-btn {
   display: none;
+}
+.rec-compact-owned {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 0;
+  margin-bottom: 8px;
+}
+.rec-compact-owned.is-empty {
+  display: none;
+}
+
+/* Faixa de sinergias atuais dos heróis marcados + bônus */
+.rec-current-synergies {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 2px 0 3px;
+  margin-bottom: 8px;
+  -webkit-overflow-scrolling: touch;
+}
+.rec-current-synergies::-webkit-scrollbar { display: none; }
+.rec-current-synergies.is-empty { display: none; }
+.rec-csyn-pill {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 7px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(15, 23, 42, 0.75);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.rec-csyn-pill strong {
+  font-variant-numeric: tabular-nums;
+}
+.rec-csyn-pill.is-near {
+  border-color: rgba(251, 146, 60, 0.72);
+  background: rgba(251, 146, 60, 0.16);
+  color: #fed7aa;
+}
+.rec-csyn-pill.is-lv4 {
+  border-color: var(--gold);
+  background: rgba(245, 184, 46, 0.24);
+  color: #fef08a;
+}
+.rec-csyn-pill.is-lv2 {
+  border-color: rgba(34, 197, 94, 0.62);
+  background: rgba(34, 197, 94, 0.16);
+  color: #bbf7d0;
+}
+
+/* Tropas de Missão desta partida */
+.rec-missions-box {
+  background: rgba(11, 16, 32, 0.52);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 10px;
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rec-missions-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.rec-missions-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.rec-missions-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.rec-mission-chip {
+  min-height: 34px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px dashed rgba(148, 163, 184, 0.5);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.rec-mission-chip.unlocked {
+  border-style: solid;
+  border-color: var(--emerald);
+  background: rgba(34, 197, 94, 0.18);
+  color: #dcfce7;
+}
+.rec-new-match-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+.rec-new-match-btn.is-stale-session {
+  border-color: rgba(245, 184, 46, 0.9);
+  background: rgba(245, 184, 46, 0.24);
+  color: #fef08a;
+  box-shadow: 0 0 10px rgba(245, 184, 46, 0.28);
 }
 
 /* Modo Compacto ativo no shell */
@@ -632,6 +801,23 @@
   font-size: 12px;
 }
 
+#tab-recommender.rec-compact .rec-close-heroes-btn {
+  display: inline-flex;
+}
+#tab-recommender.rec-compact #recDummyBox:not(.enabled) #recDummyHint {
+  display: none;
+}
+#tab-recommender.rec-compact .rec-context-card .rec-block-head { order: 1; }
+#tab-recommender.rec-compact .rec-context-card .rec-emblems-bar { order: 2; }
+#tab-recommender.rec-compact .rec-context-card .rec-dummy-box { order: 3; }
+#tab-recommender.rec-compact .rec-context-card .rec-missions-box { order: 4; }
+#tab-recommender.rec-compact .rec-context-card .rec-ctx-grid { order: 5; }
+#tab-recommender.rec-compact .rec-context-card #btnRecSyncBuilder {
+  padding: 3px 7px;
+  min-height: 30px;
+  font-size: 11px;
+}
+
 /* Linha compacta Meus heróis */
 #tab-recommender.rec-compact .rec-compact-owned {
   display: flex;
@@ -639,7 +825,7 @@
   flex-wrap: wrap;
   gap: 6px;
   padding: 2px 0;
-  margin-bottom: 6px;
+  margin-bottom: 8px;
 }
 #tab-recommender.rec-compact .rec-compact-owned.is-empty {
   display: none;
@@ -1046,12 +1232,26 @@
   align-items: center;
   gap: 5px;
   padding: 5px 8px;
+  min-height: 34px;
   border-radius: 8px;
   font-size: 12px;
   font-weight: 800;
+  font-family: inherit;
+  cursor: pointer;
   background: var(--bg-surface-2);
   border: 1px solid var(--border);
   color: var(--text-primary);
+  transition: transform 0.1s, border-color 0.12s;
+}
+.rec-hero-pill:active { transform: scale(0.96); }
+.rec-result-card.is-pinned-comp {
+  border-color: rgba(56, 189, 248, 0.78);
+  box-shadow: 0 0 14px rgba(56, 189, 248, 0.18);
+}
+.rec-pin-btn.is-pinned {
+  border-color: rgba(56, 189, 248, 0.78);
+  background: rgba(56, 189, 248, 0.18);
+  color: #bae6fd;
 }
 .rec-hero-pill.owned {
   background: #131d33;
@@ -1266,14 +1466,11 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px;
   }
-  #tab-recommender .rec-sugg-traits {
-    display: none;
-  }
 }
 
 @media (max-width: 440px) {
-  #tab-recommender:not(.rec-compact) .rec-sugg-traits {
-    display: none;
+  .rec-sugg-chip {
+    min-height: 52px;
   }
 }
 

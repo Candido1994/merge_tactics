@@ -40,14 +40,15 @@ const RECOMMENDER_LEVELS = [
   { min: 2, pts: 1 },
   { min: 4, pts: 2 }
 ];
-const RECOMMENDER_TOP_K = 500;
+const RECOMMENDER_TOP_K = 100;
 const RECOMMENDER_PAGE_SIZE = 20;
-const RECOMMENDER_CACHE_LIMIT = 30;
+const RECOMMENDER_CACHE_LIMIT = 40;
 const REC_SUGGEST_COUNT = 8;
-const REC_SUGGEST_TIER = "s"; // "s" | "sa"
-const REC_AUTO_SEARCH_DEBOUNCE_MS = 150;
-const REC_TAP_FEEDBACK_MS = 260;
+const REC_SUGGEST_TIER = "sa"; // "s" | "sa" (desempate por maior número de atributos ativos)
+const REC_AUTO_SEARCH_DEBOUNCE_MS = 40;
+const REC_TAP_FEEDBACK_MS = 100;
 const REC_UNDO_MAX = 15;
+const REC_WORKER_PREEMPT_MS = 120;
 
 const REC_ALL_TRAITS = [...ORIGINS, ...CLASSES];
 const REC_TRAIT_IDX = {};
@@ -59,14 +60,23 @@ const recommenderCache = new Map();
 let recommenderWorker = null;
 let recommenderWorkerUrl = null;
 let recommenderJobId = 0;
-
-let recommenderSuggWorker = null;
-let recommenderSuggWorkerUrl = null;
-let recommenderSuggJobId = 0;
+let workerBusySince = 0;
+let activeJobMeta = null;
 
 let recommenderAutoTimer = null;
 let recommenderTapTimer = null;
 let lastCompactViewport = isCompactViewport();
+
+function getUnlockedMissionSet() {
+  const list = state.recommender.unlockedMissionIds || [];
+  return new Set(list);
+}
+
+function isTroopMissionLocked(troop, unlockedSet = null) {
+  if (!troop || !troop.mission) return false;
+  const set = unlockedSet || getUnlockedMissionSet();
+  return !set.has(troop.id);
+}
 
 export function getRecommendedTeamSizeFromRuler(rulerId = state.rulerId) {
   const ruler = rulerId ? RULER_MAP[rulerId] : null;
@@ -181,20 +191,28 @@ function getRecommenderCacheKey(modeOverride = null) {
   const mode = modeOverride || r.mode;
   const ownedSorted = [...r.ownedIds].sort();
   const traitsSorted = [...r.desiredTraits].sort();
+  const unlockedSorted = [...(r.unlockedMissionIds || [])].sort();
+  const emblemsSorted = [...(r.emblemTraits || [])].sort();
   const bonusVec = computeRecommenderBonusVector();
   const levelsKey = RECOMMENDER_LEVELS.map(l => `${l.min}:${l.pts}`).join(",");
-  return JSON.stringify(["v5_ruler_dummy_emblems", r.teamSize, ownedSorted, mode, traitsSorted, r.traitMin, r.traitLogic, levelsKey, REC_SUGGEST_TIER, bonusVec]);
-}
-
-function getRecommenderSuggCacheKey() {
-  const r = state.recommender;
-  const suggMode = r.ownedIds.length >= r.teamSize ? "pool_sugg" : "include";
-  return `sugg|${getRecommenderCacheKey(suggMode)}`;
+  return JSON.stringify([
+    "v6_sa_missions_emblems",
+    r.teamSize,
+    ownedSorted,
+    mode,
+    traitsSorted,
+    r.traitMin,
+    r.traitLogic,
+    levelsKey,
+    REC_SUGGEST_TIER,
+    bonusVec,
+    unlockedSorted,
+    emblemsSorted
+  ]);
 }
 
 function canAutoRunRecommender() {
-  const r = state.recommender;
-  return r.ownedIds.length >= 1 || r.teamSize <= 6;
+  return true;
 }
 
 function setRecommenderCache(key, entry) {
@@ -206,16 +224,84 @@ function setRecommenderCache(key, entry) {
   recommenderCache.set(key, entry);
 }
 
+function computeTraitPts(c) {
+  let pts = 0;
+  for (let j = 0; j < RECOMMENDER_LEVELS.length; j++) {
+    if (c >= RECOMMENDER_LEVELS[j].min) pts = RECOMMENDER_LEVELS[j].pts;
+  }
+  return pts;
+}
+
+function computeHeroImmediateImpact(troopIdx, curCounts) {
+  const t = TROOPS[troopIdx];
+  const oIdx = REC_TRAIT_IDX[t.origin];
+  const cIdx = REC_TRAIT_IDX[t.cls];
+  const oldO = curCounts[oIdx] || 0;
+  const newO = oldO + 1;
+  const oldC = curCounts[cIdx] || 0;
+  const newC = oldC + 1;
+
+  const deltaS = (computeTraitPts(newO) - computeTraitPts(oldO)) + (computeTraitPts(newC) - computeTraitPts(oldC));
+  const deltaA = ((oldO < 2 && newO >= 2) ? 1 : 0) + ((oldC < 2 && newC >= 2) ? 1 : 0);
+  const prog = ((oldO === 2 && newO === 3) ? 1 : 0) + ((oldC === 2 && newC === 3) ? 1 : 0);
+
+  const buildTag = (meta, oldCnt, newCnt) => {
+    if (oldCnt < 4 && newCnt >= 4) {
+      return { prio: 4, html: `<span class="rec-sugg-tag is-lv4">${meta.icon}4✓</span>`, text: `fecha ${meta.name} Nv.4` };
+    }
+    if (oldCnt < 2 && newCnt >= 2) {
+      return { prio: 3, html: `<span class="rec-sugg-tag is-lv2">${meta.icon}2✓</span>`, text: `ativa ${meta.name} Nv.2` };
+    }
+    if (newCnt === 3) {
+      return { prio: 2, html: `<span class="rec-sugg-tag is-near">${meta.icon}3/4</span>`, text: `${meta.name} 3/4` };
+    }
+    if (newCnt === 1) {
+      return { prio: 0, html: `<span class="rec-sugg-tag">${meta.icon}1/2</span>`, text: `${meta.name} 1/2` };
+    }
+    return { prio: 1, html: `<span class="rec-sugg-tag">${meta.icon}${newCnt}</span>`, text: `${meta.name} ${newCnt}` };
+  };
+
+  const tO = buildTag(TRAIT_MAP[t.origin], oldO, newO);
+  const tC = buildTag(TRAIT_MAP[t.cls], oldC, newC);
+  const tags = [tO, tC].sort((x, y) => y.prio - x.prio);
+
+  const bothFresh = tO.prio === 0 && tC.prio === 0;
+  const reasonHtml = bothFresh
+    ? `<span class="rec-sugg-tag">${TRAIT_MAP[t.origin].icon}${TRAIT_MAP[t.cls].icon}</span>`
+    : tags.map(tg => tg.html).join("");
+  const reasonText = bothFresh
+    ? `${TRAIT_MAP[t.origin].name} • ${TRAIT_MAP[t.cls].name}`
+    : tags.filter(tg => tg.prio >= 2 || bothFresh).map(tg => tg.text).join("; ") || tags.map(tg => tg.text).join("; ");
+
+  return { deltaS, deltaA, prog, reasonHtml, reasonText };
+}
+
 function computeSuggestionsFromStats(suggestStats, ownedIds, isLocalEstimate = false) {
   if (!suggestStats || !suggestStats.eliteTotal || suggestStats.bestS < 0 || !Array.isArray(suggestStats.heroCount)) {
     return null;
   }
   const eliteTotal = suggestStats.eliteTotal;
   const heroCount = suggestStats.heroCount;
+  const eliteBestM = typeof suggestStats.bestM === "number" ? suggestStats.bestM : 0;
   const ownedIdxSet = new Set();
+  const ownedIdxs = [];
   for (let i = 0; i < ownedIds.length; i++) {
     const idx = REC_TROOP_IDX[ownedIds[i]];
-    if (idx !== undefined) ownedIdxSet.add(idx);
+    if (idx !== undefined && !ownedIdxSet.has(idx)) {
+      ownedIdxSet.add(idx);
+      ownedIdxs.push(idx);
+    }
+  }
+
+  const bonusVec = computeRecommenderBonusVector();
+  const curCounts = computeComboTraitCounts(ownedIdxs, bonusVec);
+  const unlockedSet = getUnlockedMissionSet();
+
+  const prevOrderMap = new Map();
+  const prevDisplayed = state.recommender.lastDisplayedSuggestions;
+  if (prevDisplayed && Array.isArray(prevDisplayed.allItems || prevDisplayed.items)) {
+    const prevList = prevDisplayed.allItems || prevDisplayed.items;
+    prevList.forEach((it, pos) => { prevOrderMap.set(it.id, pos); });
   }
 
   const items = [];
@@ -224,34 +310,53 @@ function computeSuggestionsFromStats(suggestStats, ownedIds, isLocalEstimate = f
     const count = heroCount[idx] || 0;
     if (count > 0) {
       const pct = Math.round((count / eliteTotal) * 100);
+      const isLockedMission = isTroopMissionLocked(TROOPS[idx], unlockedSet);
+      const impact = computeHeroImmediateImpact(idx, curCounts);
       items.push({
         idx,
         id: TROOPS[idx].id,
         count,
         eliteTotal,
         pct,
-        pctLabel: pct === 0 ? "<1%" : `${pct}%`
+        pctLabel: pct === 0 ? "<1%" : `${pct}%`,
+        isLockedMission,
+        impact
       });
     }
   }
 
   items.sort((a, b) => {
-    const mA = TROOPS[a.idx].mission ? 1 : 0;
-    const mB = TROOPS[b.idx].mission ? 1 : 0;
+    const mA = a.isLockedMission ? 1 : 0;
+    const mB = b.isLockedMission ? 1 : 0;
     if (mA !== mB) return mA - mB;
     if (b.count !== a.count) return b.count - a.count;
+    if (b.impact.deltaS !== a.impact.deltaS) return b.impact.deltaS - a.impact.deltaS;
+    if (b.impact.deltaA !== a.impact.deltaA) return b.impact.deltaA - a.impact.deltaA;
+    if (b.impact.prog !== a.impact.prog) return b.impact.prog - a.impact.prog;
+    const pA = prevOrderMap.has(a.id) ? prevOrderMap.get(a.id) : 9999;
+    const pB = prevOrderMap.has(b.id) ? prevOrderMap.get(b.id) : 9999;
+    if (pA !== pB) return pA - pB;
     return TROOPS[a.idx].name.localeCompare(TROOPS[b.idx].name, "pt-BR");
   });
 
-  // Se houver heróis liberados nas melhores comps, ocultar os bloqueados por missão para focar apenas nas melhores opções imediatas
-  const unlockedItems = items.filter(it => !TROOPS[it.idx].mission);
-  const bestItems = unlockedItems.length > 0 ? unlockedItems : items;
+  // Se houver comps sem missão bloqueada (bestM === 0), ocultar bloqueados;
+  // se TODAS as comps válidas exigem missão (bestM > 0), nunca ocultar a peça obrigatória!
+  const bestItems = eliteBestM === 0
+    ? (() => {
+        const unlockedItems = items.filter(it => !it.isLockedMission);
+        return unlockedItems.length > 0 ? unlockedItems : items;
+      })()
+    : items;
 
   return {
+    bestM: eliteBestM,
     bestS: suggestStats.bestS,
     bestA: suggestStats.bestA,
+    poolBestS: typeof suggestStats.poolBestS === "number" ? suggestStats.poolBestS : undefined,
+    poolBestA: typeof suggestStats.poolBestA === "number" ? suggestStats.poolBestA : undefined,
     eliteTotal,
-    items: bestItems.slice(0, REC_SUGGEST_COUNT),
+    items: bestItems,
+    allItems: bestItems,
     isLocalEstimate
   };
 }
@@ -259,7 +364,10 @@ function computeSuggestionsFromStats(suggestStats, ownedIds, isLocalEstimate = f
 function captureRecommenderSnapshot() {
   const r = state.recommender;
   const prevData = getCurrentSuggestionData() || r.lastDisplayedSuggestions;
+  const prevList = prevData ? (prevData.allItems || prevData.items || []) : [];
   return {
+    rulerId: state.rulerId,
+    modifierId: state.modifierId,
     ownedIds: [...r.ownedIds],
     mode: r.mode,
     teamSize: r.teamSize,
@@ -268,15 +376,19 @@ function captureRecommenderSnapshot() {
     traitMin: r.traitMin,
     traitLogic: r.traitLogic,
     emblemTraits: [...(r.emblemTraits || [])],
+    unlockedMissionIds: [...(r.unlockedMissionIds || [])],
+    pinnedCompIds: Array.isArray(r.pinnedCompIds) ? [...r.pinnedCompIds] : null,
     dummyEnabled: !!r.dummyEnabled,
     dummyOrigin: r.dummyOrigin,
     dummyClass: r.dummyClass,
     prevData: prevData
       ? {
+          bestM: typeof prevData.bestM === "number" ? prevData.bestM : 0,
           bestS: prevData.bestS,
           bestA: prevData.bestA,
           eliteTotal: prevData.eliteTotal,
-          items: (prevData.items || []).map(s => ({ ...s })),
+          items: prevList.map(s => ({ ...s })),
+          allItems: prevList.map(s => ({ ...s })),
           isLocalEstimate: true
         }
       : null
@@ -309,6 +421,13 @@ export function undoRecommender() {
     recommenderTapTimer = null;
   }
 
+  let boardChanged = false;
+  if (state.rulerId !== snap.rulerId || state.modifierId !== snap.modifierId) {
+    state.rulerId = snap.rulerId;
+    state.modifierId = snap.modifierId;
+    boardChanged = true;
+  }
+
   r.ownedIds = snap.ownedIds;
   r.mode = snap.mode;
   r.teamSize = snap.teamSize;
@@ -317,6 +436,8 @@ export function undoRecommender() {
   r.traitMin = snap.traitMin;
   r.traitLogic = snap.traitLogic;
   r.emblemTraits = snap.emblemTraits;
+  r.unlockedMissionIds = Array.isArray(snap.unlockedMissionIds) ? snap.unlockedMissionIds : [];
+  r.pinnedCompIds = Array.isArray(snap.pinnedCompIds) ? snap.pinnedCompIds : null;
   r.dummyEnabled = snap.dummyEnabled;
   r.dummyOrigin = snap.dummyOrigin;
   r.dummyClass = snap.dummyClass;
@@ -325,15 +446,71 @@ export function undoRecommender() {
   if (snap.prevData && Array.isArray(snap.prevData.items)) {
     const restoredItems = snap.prevData.items.filter(s => !ownedSet.has(s.id));
     r.localSuggestions = restoredItems.length > 0
-      ? { ...snap.prevData, items: restoredItems, isLocalEstimate: true }
+      ? { ...snap.prevData, items: restoredItems, allItems: restoredItems, isLocalEstimate: true }
       : null;
   } else {
     r.localSuggestions = null;
   }
 
+  if (boardChanged) {
+    saveBoardStorage();
+    if (deps.renderAll) deps.renderAll();
+  }
+
   markRecommenderDirty({ preserveLocal: true, preserveUndo: true });
   updateUndoBtn();
-  announceRecommender("Última ação no Recomendador desfeita.");
+  const msg = snap.label ? `↩ Desfeito: ${snap.label}` : "↩ Última ação desfeita.";
+  showToast(msg);
+  announceRecommender(msg);
+}
+
+function hasActiveMatchState() {
+  const r = state.recommender;
+  return Boolean(
+    r.ownedIds.length ||
+    (r.emblemTraits && r.emblemTraits.length) ||
+    r.dummyEnabled ||
+    r.desiredTraits.length ||
+    (r.unlockedMissionIds && r.unlockedMissionIds.length) ||
+    r.pinnedCompIds ||
+    state.modifierId ||
+    r.mode !== "include" ||
+    r.teamSizeManual
+  );
+}
+
+export function resetRecommenderMatch() {
+  const r = state.recommender;
+  if (!hasActiveMatchState()) {
+    showToast("Partida já está limpa.");
+    return;
+  }
+  pushRecommenderHistory("Nova Partida");
+  r.ownedIds = [];
+  r.emblemTraits = [];
+  r.dummyEnabled = false;
+  r.desiredTraits = [];
+  r.unlockedMissionIds = [];
+  r.pinnedCompIds = null;
+  r.mode = "include";
+  r.teamSizeManual = false;
+  r.teamSize = getRecommendedTeamSizeFromRuler(state.rulerId);
+  r.heroSearch = "";
+  r.heroOriginFilter = "all";
+  r.heroClassFilter = "all";
+  r.showAllSuggestions = false;
+  r.isStaleSession = false;
+  r.showAllBlockers = false;
+  state.modifierId = null;
+
+  const searchEl = document.getElementById("recHeroSearch");
+  if (searchEl) searchEl.value = "";
+
+  saveBoardStorage();
+  if (deps.renderAll) deps.renderAll();
+  markRecommenderDirty({ preserveUndo: true });
+  showToast("🔄 Nova partida pronta (Líder mantido)", "Desfazer", undoRecommender);
+  announceRecommender("Nova partida iniciada. Líder mantido.");
 }
 
 function getCurrentSuggestionData() {
@@ -341,28 +518,42 @@ function getCurrentSuggestionData() {
   const ownedSet = new Set(r.ownedIds);
 
   if (r.localSuggestions && typeof r.localSuggestions === "object") {
+    const srcList = r.localSuggestions.allItems || r.localSuggestions.items || [];
+    const filtered = srcList.filter(item => !ownedSet.has(item.id));
     return {
       ...r.localSuggestions,
-      items: (r.localSuggestions.items || []).filter(item => !ownedSet.has(item.id))
+      items: filtered,
+      allItems: filtered
     };
   }
 
-  const src = r.mode === "include"
-    ? (r.lastResult && r.lastResult.mode === "include" ? r.lastResult : null)
-    : r.suggResult;
+  const res = r.lastResult;
+  if (!res) return null;
 
-  if (src && src.suggestStats) {
-    return computeSuggestionsFromStats(src.suggestStats, r.ownedIds, false);
+  if (r.mode === "include" && res.mode === "include" && res.suggestStats) {
+    return computeSuggestionsFromStats(res.suggestStats, r.ownedIds, false);
+  }
+  if (r.mode === "pool" && res.mode === "pool" && res.poolSuggStats) {
+    return computeSuggestionsFromStats(res.poolSuggStats, r.ownedIds, false);
   }
   return null;
 }
 
+function arraysEqualSorted(a, b) {
+  const sa = [...(a || [])].sort();
+  const sb = [...(b || [])].sort();
+  if (sa.length !== sb.length) return false;
+  for (let i = 0; i < sa.length; i++) if (sa[i] !== sb[i]) return false;
+  return true;
+}
+
 function computeInstantLocalSuggestions() {
   const r = state.recommender;
-  const src = r.mode === "include"
-    ? (r.lastResult && r.lastResult.mode === "include" ? r.lastResult : null)
-    : (r.suggResult && r.suggResult.mode === "include" ? r.suggResult : null);
+  if (r.mode !== "include") return null;
+  const src = r.lastResult && r.lastResult.mode === "include" ? r.lastResult : null;
   if (!src || !Array.isArray(src.top) || !src.top.length) return null;
+  // Só usar estimativa local quando a amostra é COMPLETA (evita viés lexicográfico de truncamento!)
+  if (typeof src.topTies !== "number" || src.topTies > src.top.length) return null;
   if (src.teamSize !== r.teamSize) return null;
   if (src.traitMin !== r.traitMin || src.traitLogic !== r.traitLogic) return null;
   const curBonus = computeRecommenderBonusVector();
@@ -370,11 +561,9 @@ function computeInstantLocalSuggestions() {
   for (let i = 0; i < 12; i++) {
     if (curBonus[i] !== srcBonus[i]) return null;
   }
-  if ((src.desiredTraitsSnapshot || []).length !== r.desiredTraits.length) return null;
-  const srcTraitSet = new Set(src.desiredTraitsSnapshot || []);
-  for (let i = 0; i < r.desiredTraits.length; i++) {
-    if (!srcTraitSet.has(r.desiredTraits[i])) return null;
-  }
+  if (!arraysEqualSorted(src.desiredTraitsSnapshot, r.desiredTraits)) return null;
+  if (!arraysEqualSorted(src.unlockedMissionSnapshot, r.unlockedMissionIds)) return null;
+  if (!arraysEqualSorted(src.emblemTraitsSnapshot, r.emblemTraits)) return null;
 
   const ownedIdxs = r.ownedIds.map(id => REC_TROOP_IDX[id]).filter(i => i !== undefined);
   if (ownedIdxs.length > r.teamSize) return null;
@@ -392,7 +581,7 @@ function computeInstantLocalSuggestions() {
   if (!filtered.length) return null;
 
   const ownedIdxSet = new Set(ownedIdxs);
-  const tierSa = REC_SUGGEST_TIER === "sa";
+  const unlockedSet = getUnlockedMissionSet();
   let localBestM = 999;
   let localBestS = -1;
   let localBestA = -1;
@@ -402,23 +591,13 @@ function computeInstantLocalSuggestions() {
     let mCnt = 0;
     for (let j = 0; j < c.ids.length; j++) {
       const hIdx = c.ids[j];
-      if (!ownedIdxSet.has(hIdx) && TROOPS[hIdx].mission) mCnt++;
+      if (!ownedIdxSet.has(hIdx) && isTroopMissionLocked(TROOPS[hIdx], unlockedSet)) mCnt++;
     }
     comboM[i] = mCnt;
-    if (tierSa) {
-      if (mCnt < localBestM || (mCnt === localBestM && (c.s > localBestS || (c.s === localBestS && c.a > localBestA)))) {
-        localBestM = mCnt;
-        localBestS = c.s;
-        localBestA = c.a;
-      }
-    } else {
-      if (mCnt < localBestM || (mCnt === localBestM && c.s > localBestS)) {
-        localBestM = mCnt;
-        localBestS = c.s;
-        localBestA = c.a;
-      } else if (mCnt === localBestM && c.s === localBestS && c.a > localBestA) {
-        localBestA = c.a;
-      }
+    if (mCnt < localBestM || (mCnt === localBestM && (c.s > localBestS || (c.s === localBestS && c.a > localBestA)))) {
+      localBestM = mCnt;
+      localBestS = c.s;
+      localBestA = c.a;
     }
   }
 
@@ -426,7 +605,7 @@ function computeInstantLocalSuggestions() {
   let eliteTotal = 0;
   for (let i = 0; i < filtered.length; i++) {
     const c = filtered[i];
-    if (comboM[i] === localBestM && c.s === localBestS && (!tierSa || c.a === localBestA)) {
+    if (comboM[i] === localBestM && c.s === localBestS && c.a === localBestA) {
       eliteTotal++;
       const ids = c.ids;
       for (let j = 0; j < ids.length; j++) {
@@ -436,7 +615,7 @@ function computeInstantLocalSuggestions() {
   }
 
   return computeSuggestionsFromStats(
-    { bestS: localBestS, bestA: localBestA, eliteTotal, heroCount },
+    { bestM: localBestM, bestS: localBestS, bestA: localBestA, eliteTotal, heroCount },
     r.ownedIds,
     true
   );
@@ -496,17 +675,42 @@ function renderBlockerBanner() {
 
   const bestTarget = blockers[0];
   const oldS = bestTarget.oldS >= 0 ? bestTarget.oldS : 0;
+  const oldA = bestTarget.oldA >= 0 ? bestTarget.oldA : 0;
   const bestNewS = bestTarget.newS;
+  const bestNewA = bestTarget.newA;
   const showAll = !!state.recommender.showAllBlockers;
-  const visibleBlockers = showAll ? blockers : blockers.slice(0, 2);
+  const defaultLimit = state.recommender.compact ? 1 : 2;
+  const visibleBlockers = showAll ? blockers : blockers.slice(0, defaultLimit);
   const hiddenCount = blockers.length - visibleBlockers.length;
+
+  let headText = "";
+  if (bestTarget.unlocksValid) {
+    headText = `⚠️ Libera comp válida (Score ${bestNewS}) vendendo/trocando 1 peça`;
+  } else if (bestNewS > oldS) {
+    headText = `⚠️ Score ${oldS} → ${bestNewS} vendendo ou trocando 1 peça`;
+  } else if (bestNewA > oldA) {
+    const dA = bestNewA - oldA;
+    headText = `⚠️ +${dA} sinergia${dA > 1 ? "s" : ""} ativa${dA > 1 ? "s" : ""} (a: ${oldA} → ${bestNewA}) trocando 1 peça`;
+  } else {
+    headText = `⚠️ Evita tropa bloqueada (Score ${bestNewS}) trocando 1 peça`;
+  }
 
   const rowsHtml = visibleBlockers.map(b => {
     const h = b.hero;
     const rep = b.replacement;
-    const gainTxt = b.unlocksValid
-      ? `libera Score ${b.newS}`
-      : (b.improvesScore ? `+${b.newS - oldS} Score` : `sem missão (S${b.newS})`);
+    let gainTxt = "";
+    if (b.unlocksValid) {
+      gainTxt = `libera S${b.newS}`;
+    } else if (b.newS > oldS && b.newA > oldA) {
+      gainTxt = `+${b.newS - oldS} Score • +${b.newA - oldA} atv.`;
+    } else if (b.newS > oldS) {
+      gainTxt = `+${b.newS - oldS} Score`;
+    } else if (b.newA > oldA) {
+      const dA = b.newA - oldA;
+      gainTxt = `+${dA} ativo${dA > 1 ? "s" : ""} (a=${b.newA})`;
+    } else {
+      gainTxt = `sem missão (S${b.newS})`;
+    }
     const swapLabel = rep ? `⇄ ${rep.icon} ${escapeHtml(rep.short)}` : "";
     const swapBtn = rep
       ? `<button type="button" class="rec-swap-btn" data-swap-from="${h.id}" data-swap-to="${rep.id}" aria-label="Trocar ${escapeHtml(h.name)} por ${escapeHtml(rep.name)}">${swapLabel}</button>`
@@ -522,13 +726,13 @@ function renderBlockerBanner() {
     `;
   }).join("");
 
-  const moreBtnHtml = blockers.length > 2
+  const moreBtnHtml = blockers.length > defaultLimit
     ? `<button type="button" class="rec-blocker-more-btn" id="btnRecBlockerMore">${showAll ? "▴ Mostrar principais" : `▾ Ver +${hiddenCount} opções`}</button>`
     : "";
 
   banner.innerHTML = `
     <div class="rec-blocker-head">
-      <span>⚠️ Score ${oldS} → ${bestNewS} vendendo ou trocando 1 peça</span>
+      <span>${headText}</span>
     </div>
     <div class="rec-blocker-list">${rowsHtml}</div>
     ${moreBtnHtml}
@@ -553,14 +757,27 @@ function renderBlockerBanner() {
 function getRecommenderValidation() {
   const r = state.recommender;
   const n = r.ownedIds.length;
+  if (Array.isArray(r.emblemTraits) && r.emblemTraits.length > r.teamSize) {
+    return {
+      title: `Você adicionou ${r.emblemTraits.length} emblemas para um time de ${r.teamSize}.`,
+      msg: `Cada herói em campo suporta apenas 1 emblema. Remova ${r.emblemTraits.length - r.teamSize} emblema(s) ou aumente o tamanho do time.`,
+      fixLabel: `Ajustar emblemas para ${r.teamSize}`,
+      fixAction: () => {
+        pushRecommenderHistory("Ajustar emblemas");
+        state.recommender.emblemTraits = state.recommender.emblemTraits.slice(0, r.teamSize);
+        markRecommenderDirty({ preserveUndo: true });
+      }
+    };
+  }
   if (r.mode === "include" && n > r.teamSize) {
     return {
       title: `Você marcou ${n} heróis para um time de ${r.teamSize}.`,
       msg: `No modo "Incluir obrigatoriamente" todos os heróis marcados precisam caber no time. Troque para "Usar só os que tenho", aumente o tamanho do time ou desmarque ${n - r.teamSize} herói(s).`,
       fixLabel: 'Trocar para "Usar só os que tenho"',
       fixAction: () => {
+        pushRecommenderHistory("Trocar modo para Pool");
         state.recommender.mode = "pool";
-        markRecommenderDirty();
+        markRecommenderDirty({ preserveUndo: true });
       }
     };
   }
@@ -571,8 +788,9 @@ function getRecommenderValidation() {
       msg: `No modo "Usar só os que tenho" você marcou ${n} de ${r.teamSize} heróis necessários. Marque mais ${faltam} herói(s) na grade ou volte para "Incluir obrigatoriamente".`,
       fixLabel: 'Trocar para "Incluir obrigatoriamente"',
       fixAction: () => {
+        pushRecommenderHistory("Trocar modo para Incluir");
         state.recommender.mode = "include";
-        markRecommenderDirty();
+        markRecommenderDirty({ preserveUndo: true });
       }
     };
   }
@@ -588,56 +806,101 @@ function terminateRecommenderWorker() {
     try { URL.revokeObjectURL(recommenderWorkerUrl); } catch (_) {}
     recommenderWorkerUrl = null;
   }
+  workerBusySince = 0;
+  activeJobMeta = null;
 }
 
-function terminateRecommenderSuggWorker() {
-  if (recommenderSuggWorker) {
-    try { recommenderSuggWorker.terminate(); } catch (_) {}
-    recommenderSuggWorker = null;
-  }
-  if (recommenderSuggWorkerUrl) {
-    try { URL.revokeObjectURL(recommenderSuggWorkerUrl); } catch (_) {}
-    recommenderSuggWorkerUrl = null;
-  }
+function getOrCreateRecommenderWorker() {
+  if (recommenderWorker) return recommenderWorker;
+  const blob = new Blob([createRecommenderWorkerSource()], { type: "application/javascript" });
+  recommenderWorkerUrl = URL.createObjectURL(blob);
+  recommenderWorker = new Worker(recommenderWorkerUrl);
+
+  recommenderWorker.onmessage = (ev) => {
+    const res = ev.data;
+    workerBusySince = 0;
+    if (!res || res.jobId !== recommenderJobId) return;
+    const meta = activeJobMeta;
+    activeJobMeta = null;
+    if (!meta) return;
+
+    const r = state.recommender;
+    const suggData = meta.snapshotMeta.mode === "include" && res.suggestStats
+      ? computeSuggestionsFromStats(res.suggestStats, meta.snapshotMeta.ownedSnapshot, false)
+      : (meta.snapshotMeta.mode === "pool" && res.poolSuggStats
+          ? computeSuggestionsFromStats(res.poolSuggStats, meta.snapshotMeta.ownedSnapshot, false)
+          : null);
+    const entry = {
+      ...res,
+      ...meta.snapshotMeta,
+      suggestStats: res.suggestStats,
+      poolSuggStats: res.poolSuggStats || null,
+      suggestions: suggData ? suggData.items : [],
+      fromCache: false
+    };
+    setRecommenderCache(meta.cacheKey, entry);
+
+    r.isSearching = false;
+    r.stale = false;
+    r.localSuggestions = null;
+    r.visibleCount = RECOMMENDER_PAGE_SIZE;
+    r.lastResult = entry;
+    renderRecommenderControls();
+    renderRecommenderResults();
+    if (recommenderTapTimer) {
+      clearTimeout(recommenderTapTimer);
+      recommenderTapTimer = null;
+      renderRecommenderSuggestions();
+    }
+  };
+
+  recommenderWorker.onerror = () => {
+    workerBusySince = 0;
+    activeJobMeta = null;
+    terminateRecommenderWorker();
+    state.recommender.isSearching = false;
+    renderRecommenderControls();
+    renderRecommenderResults();
+    showToast("Erro ao calcular combinações.");
+  };
+
+  return recommenderWorker;
 }
 
-function scheduleRecommenderAutoSearch() {
+function scheduleRecommenderAutoSearch(opts = {}) {
   clearTimeout(recommenderAutoTimer);
   recommenderAutoTimer = null;
 
-  if (state.recommender.isSearching || recommenderWorker) {
+  if (state.recommender.isSearching && workerBusySince && (Date.now() - workerBusySince > REC_WORKER_PREEMPT_MS)) {
     recommenderJobId++;
     terminateRecommenderWorker();
     state.recommender.isSearching = false;
   }
-  if (state.recommender.isSuggSearching || recommenderSuggWorker) {
-    recommenderSuggJobId++;
-    terminateRecommenderSuggWorker();
-    state.recommender.isSuggSearching = false;
-  }
 
   if (!canAutoRunRecommender()) return;
+
+  const delay = opts.immediate ? 0 : REC_AUTO_SEARCH_DEBOUNCE_MS;
+  if (delay === 0) {
+    runRecommenderSearch({ auto: true });
+    return;
+  }
 
   recommenderAutoTimer = setTimeout(() => {
     recommenderAutoTimer = null;
     runRecommenderSearch({ auto: true });
-  }, REC_AUTO_SEARCH_DEBOUNCE_MS);
+  }, delay);
 }
 
 export function markRecommenderDirty(opts = {}) {
   const r = state.recommender;
   if (r.lastResult) r.stale = true;
-  if (r.suggResult) r.suggStale = true;
   if (!opts.preserveLocal) r.localSuggestions = null;
 
   saveRecommenderStorage();
-  scheduleRecommenderAutoSearch();
+  scheduleRecommenderAutoSearch({ immediate: !!opts.immediate });
   updateUndoBtn();
   renderRecommenderControls();
   renderRecommenderResults({ skipSuggestions: !!opts.deferSuggestionsRender });
-  if (!opts.deferSuggestionsRender) {
-    renderRecommenderSuggestions();
-  }
 }
 
 function toggleRecommenderHero(troopId, opts = {}) {
@@ -646,6 +909,7 @@ function toggleRecommenderHero(troopId, opts = {}) {
   const troop = TROOP_MAP[troopId];
   const fromSuggestion = !!opts.fromSuggestion;
   const fromCompactOwned = !!opts.fromCompactOwned;
+  const fromHeroCard = !!opts.fromHeroCard;
   const existingIdx = r.ownedIds.indexOf(troopId);
 
   if (fromSuggestion && existingIdx >= 0) return;
@@ -659,7 +923,7 @@ function toggleRecommenderHero(troopId, opts = {}) {
 
   if (existingIdx >= 0) {
     r.ownedIds.splice(existingIdx, 1);
-    markRecommenderDirty({ preserveLocal: false, preserveUndo: true });
+    markRecommenderDirty({ preserveLocal: false, preserveUndo: true, immediate: true });
     if (fromCompactOwned) {
       showToast(`${troop.icon} ${troop.name} removido.`, "Desfazer", undoRecommender);
     }
@@ -668,6 +932,15 @@ function toggleRecommenderHero(troopId, opts = {}) {
   }
 
   r.ownedIds.push(troopId);
+
+  // No modo compacto, marcar herói via busca em ＋ Heróis limpa a busca e volta para as sugestões
+  if (fromHeroCard && r.compact && r.heroSearch && r.heroSearch.trim().length > 0) {
+    r.heroSearch = "";
+    const searchEl = document.getElementById("recHeroSearch");
+    if (searchEl) searchEl.value = "";
+    r.compactShowHeroes = false;
+    syncRecommenderCompactShell();
+  }
 
   const instant = computeInstantLocalSuggestions();
   r.localSuggestions = instant || null;
@@ -681,7 +954,8 @@ function toggleRecommenderHero(troopId, opts = {}) {
     markRecommenderDirty({
       preserveLocal: true,
       preserveUndo: true,
-      deferSuggestionsRender: true
+      deferSuggestionsRender: true,
+      immediate: true
     });
     announceRecommender(`${troop.name} adicionado.`);
     recommenderTapTimer = setTimeout(() => {
@@ -691,7 +965,8 @@ function toggleRecommenderHero(troopId, opts = {}) {
   } else {
     markRecommenderDirty({
       preserveLocal: true,
-      preserveUndo: true
+      preserveUndo: true,
+      immediate: true
     });
     announceRecommender(`${troop.name} adicionado.`);
   }
@@ -703,10 +978,12 @@ function createRecommenderWorkerSource() {
       const d = ev.data;
       const t0 = performance.now();
       const troops = d.troops;
-      const troopMission = d.troopMission || new Array(troops.length).fill(0);
+      const nTroops = troops.length;
+      const troopMission = d.troopMission || new Array(nTroops).fill(0);
       const teamSize = d.teamSize;
       const ownedIdxs = d.ownedIdxs;
       const mode = d.mode;
+      const includePoolSugg = !!d.includePoolSugg;
       const desiredTraits = d.desiredTraits;
       const desiredMin = d.desiredMin;
       const desiredLogic = d.desiredLogic;
@@ -714,6 +991,17 @@ function createRecommenderWorkerSource() {
       const topK = d.topK;
       const suggestTier = d.suggestTier === "sa" ? "sa" : "s";
       const tierSa = suggestTier === "sa";
+
+      const emblemTraitIdxs = Array.isArray(d.emblemTraitIdxs) ? d.emblemTraitIdxs : [];
+      const E = emblemTraitIdxs.length;
+      const embMult = new Int8Array(12);
+      const uniqueEmbTraits = [];
+      for (let i = 0; i < E; i++) {
+        const et = emblemTraitIdxs[i] | 0;
+        if (embMult[et] === 0) uniqueEmbTraits.push(et);
+        embMult[et]++;
+      }
+
       const bonusCounts = new Int8Array(12);
       let maxBonus = 0;
       if (Array.isArray(d.bonusCounts)) {
@@ -736,124 +1024,96 @@ function createRecommenderWorkerSource() {
         activeByCount[c] = pts > 0 ? 1 : 0;
       }
 
-      const ownedSet = new Set(ownedIdxs);
-      const counts = new Int8Array(12);
-      const heap = [];
-      let totalValid = 0;
-      let bestM = 999;
-      let bestS = -1;
-      let bestA = -1;
-      let topTies = 0;
-      let seq = 0;
-
-      let eliteBestM = 999;
-      let eliteBestS = -1;
-      let eliteBestA = -1;
-      let eliteTotal = 0;
-      const heroCount = new Int32Array(troops.length);
-
       const hasFilter = desiredTraits.length > 0;
       const isAnd = desiredLogic === "AND";
       const nDes = desiredTraits.length;
 
-      function isBetter(a, b) {
-        if (a.m !== b.m) return a.m < b.m;
-        if (a.s !== b.s) return a.s > b.s;
-        if (a.a !== b.a) return a.a > b.a;
-        if (a.owned !== b.owned) return a.owned > b.owned;
-        return a.seq < b.seq;
+      function nCr(n, k) {
+        if (k < 0 || k > n) return 0;
+        if (k === 0 || k === n) return 1;
+        if (k > n - k) k = n - k;
+        let res = 1;
+        for (let i = 1; i <= k; i++) {
+          res = (res * (n - k + i)) / i;
+        }
+        return Math.round(res);
       }
 
-      function siftUp(i) {
-        while (i > 0) {
-          const p = (i - 1) >> 1;
-          if (isBetter(heap[p], heap[i])) {
-            const tmp = heap[i]; heap[i] = heap[p]; heap[p] = tmp;
-            i = p;
-          } else break;
+      // Validação exata de emblemas:
+      // 1 emblema por herói em campo, e um emblema de atributo X só pode ir em herói que NÃO possui X.
+      function canAssignEmblems(comboIds, curCounts) {
+        if (E === 0) return true;
+        if (E > teamSize) return false;
+        if (E === 1) {
+          const t = emblemTraitIdxs[0];
+          return (curCounts[t] - bonusCounts[t]) < teamSize;
         }
-      }
-
-      function siftDown(i) {
-        const n = heap.length;
-        while (true) {
-          const l = (i << 1) + 1;
-          const r = l + 1;
-          let worst = i;
-          if (l < n && isBetter(heap[worst], heap[l])) worst = l;
-          if (r < n && isBetter(heap[worst], heap[r])) worst = r;
-          if (worst !== i) {
-            const tmp = heap[i]; heap[i] = heap[worst]; heap[worst] = tmp;
-            i = worst;
-          } else break;
+        for (let u = 0; u < uniqueEmbTraits.length; u++) {
+          const t = uniqueEmbTraits[u];
+          if (teamSize - (curCounts[t] - bonusCounts[t]) < embMult[t]) return false;
         }
-      }
-
-      function pushLeaf(idsBuilder, ownedInCombo, unownedMissionCnt, addEliteHeroes) {
-        totalValid++;
-        const m = unownedMissionCnt;
-        let s = 0, a = 0;
-        for (let t = 0; t < 12; t++) {
-          const ct = counts[t];
-          s += ptsByCount[ct];
-          a += activeByCount[ct];
-        }
-        if (m < bestM || (m === bestM && (s > bestS || (s === bestS && a > bestA)))) {
-          bestM = m;
-          bestS = s;
-          bestA = a;
-          topTies = 1;
-        } else if (m === bestM && s === bestS && a === bestA) {
-          topTies++;
-        }
-
-        if (tierSa) {
-          if (m < eliteBestM || (m === eliteBestM && (s > eliteBestS || (s === eliteBestS && a > eliteBestA)))) {
-            eliteBestM = m;
-            eliteBestS = s;
-            eliteBestA = a;
-            eliteTotal = 1;
-            heroCount.fill(0);
-            addEliteHeroes();
-          } else if (m === eliteBestM && s === eliteBestS && a === eliteBestA) {
-            eliteTotal++;
-            addEliteHeroes();
+        const nC = comboIds.length;
+        function match(ei, usedMask) {
+          if (ei === E) return true;
+          const emb = emblemTraitIdxs[ei];
+          for (let hi = 0; hi < nC; hi++) {
+            const bit = 1 << hi;
+            if (usedMask & bit) continue;
+            const pair = troops[comboIds[hi]];
+            if (pair[0] !== emb && pair[1] !== emb) {
+              if (match(ei + 1, usedMask | bit)) return true;
+            }
           }
-        } else {
-          if (m < eliteBestM || (m === eliteBestM && s > eliteBestS)) {
-            eliteBestM = m;
-            eliteBestS = s;
-            eliteBestA = a;
-            eliteTotal = 1;
-            heroCount.fill(0);
-            addEliteHeroes();
-          } else if (m === eliteBestM && s === eliteBestS) {
-            eliteTotal++;
-            if (a > eliteBestA) eliteBestA = a;
-            addEliteHeroes();
+          return false;
+        }
+        return match(0, 0);
+      }
+
+      // Upper bound admissível (O(6) por grupo) para score s e ativos a com 'left' vagas restantes.
+      // Assume níveis [2:1, 4:2] (máx Nv.4). Para outros níveis cai em bound conservador seguro.
+      const isStandardLevels = levels.length === 2 && levels[0].min === 2 && levels[0].pts === 1 && levels[1].min === 4 && levels[1].pts === 2;
+      function upperBoundGroup(arrCounts, start, avail, left) {
+        let curS = 0, curA = 0;
+        let s1 = 0, s2 = 0;
+        let a1 = 0, a2 = 0;
+        for (let t = start; t < start + 6; t++) {
+          const c = arrCounts[t];
+          const av = avail[t];
+          if (c >= 4) { curS += 2; curA += 1; continue; }
+          if (c === 3) {
+            curS += 1; curA += 1;
+            if (av >= 1) s1++;
+          } else if (c === 2) {
+            curS += 1; curA += 1;
+            if (av >= 2) s2++;
+          } else if (c === 1) {
+            if (av >= 1) {
+              s1++; a1++;
+              if (av >= 3) s2++;
+            }
+          } else {
+            if (av >= 2) {
+              s2++; a2++;
+              if (av >= 4) s2++;
+            }
           }
         }
+        const takeS1 = s1 < left ? s1 : left;
+        const takeS2 = s2 < ((left - takeS1) >> 1) ? s2 : ((left - takeS1) >> 1);
+        const maxS = curS + takeS1 + takeS2;
 
-        if (heap.length < topK) {
-          heap.push({ m, s, a, owned: ownedInCombo, seq, ids: idsBuilder() });
-          siftUp(heap.length - 1);
-        } else {
-          const w = heap[0];
-          if (m < w.m || (m === w.m && (s > w.s || (s === w.s && (a > w.a || (a === w.a && ownedInCombo > w.owned)))))) {
-            heap[0] = { m, s, a, owned: ownedInCombo, seq, ids: idsBuilder() };
-            siftDown(0);
-          }
-        }
-        seq++;
+        const takeA1 = a1 < left ? a1 : left;
+        const takeA2 = a2 < ((left - takeA1) >> 1) ? a2 : ((left - takeA1) >> 1);
+        const maxA = curA + takeA1 + takeA2;
+        return (maxS << 8) | maxA;
       }
 
-      function canSatisfyWith(remAvailArr, pos, left) {
-        const avail = remAvailArr[pos];
+      function canSatisfyWith(arrCounts, avail, left) {
         if (isAnd) {
           let needO = 0, needC = 0;
           for (let j = 0; j < nDes; j++) {
             const t = desiredTraits[j];
-            const need = desiredMin - counts[t];
+            const need = desiredMin - arrCounts[t];
             if (need > 0) {
               if (need > left || need > avail[t]) return false;
               if (t < 6) needO += need;
@@ -865,7 +1125,7 @@ function createRecommenderWorkerSource() {
         } else {
           for (let j = 0; j < nDes; j++) {
             const t = desiredTraits[j];
-            const need = desiredMin - counts[t];
+            const need = desiredMin - arrCounts[t];
             if (need <= 0) return true;
             if (need <= left && need <= avail[t]) return true;
           }
@@ -873,24 +1133,50 @@ function createRecommenderWorkerSource() {
         }
       }
 
-      function runStandard(fixed, free, ownedInCombo) {
-        const slotsLeft = teamSize - fixed.length;
-        const M = free.length;
-        if (slotsLeft < 0 || slotsLeft > M) return;
+      function sortFreeByMission(list, ownedSetRef) {
+        const free0 = [];
+        const free1 = [];
+        for (let i = 0; i < list.length; i++) {
+          const idx = list[i];
+          const isM = ownedSetRef && ownedSetRef.has(idx) ? 0 : troopMission[idx];
+          if (isM) free1.push(idx);
+          else free0.push(idx);
+        }
+        return free0.concat(free1);
+      }
 
-        counts.set(bonusCounts);
+      function buildSortedCombo(fixed, chosen, nf, slotsLeft) {
+        const res = new Array(nf + slotsLeft);
+        let k = 0;
+        for (let i = 0; i < nf; i++) res[k++] = fixed[i];
+        for (let i = 0; i < slotsLeft; i++) res[k++] = chosen[i];
+        res.sort((x, y) => x - y);
+        return res;
+      }
+
+      const ownedSet = new Set(ownedIdxs);
+
+      // Solver genérico Branch-and-Bound exato
+      function runBnB(fixed, freeRaw, ownedInCombo, ownedSetRef, collectTop, pruneFloor) {
         const nf = fixed.length;
+        const slotsLeft = teamSize - nf;
+        const M = freeRaw.length;
+        if (slotsLeft < 0 || slotsLeft > M) {
+          return { totalValid: 0, bestM: 999, bestS: -1, bestA: -1, topTies: 0, bestTop: [], heroCount: new Int32Array(nTroops) };
+        }
+
+        const free = sortFreeByMission(freeRaw, ownedSetRef);
+        const lCounts = new Int8Array(bonusCounts);
         for (let i = 0; i < nf; i++) {
           const pair = troops[fixed[i]];
-          counts[pair[0]]++;
-          counts[pair[1]]++;
+          lCounts[pair[0]]++;
+          lCounts[pair[1]]++;
         }
 
         const remAvail = new Array(M + 1);
         remAvail[M] = new Int8Array(12);
         for (let pos = M - 1; pos >= 0; pos--) {
-          const prev = remAvail[pos + 1];
-          const cur = new Int8Array(prev);
+          const cur = new Int8Array(remAvail[pos + 1]);
           const pair = troops[free[pos]];
           cur[pair[0]]++;
           cur[pair[1]]++;
@@ -904,305 +1190,237 @@ function createRecommenderWorkerSource() {
           const fIdx = free[i];
           freeO[i] = troops[fIdx][0];
           freeC[i] = troops[fIdx][1];
-          freeM[i] = ownedSet.has(fIdx) ? 0 : troopMission[fIdx];
+          freeM[i] = ownedSetRef && ownedSetRef.has(fIdx) ? 0 : troopMission[fIdx];
         }
 
         const chosen = new Int16Array(slotsLeft);
+        const tmpCombo = E > 0 ? new Int16Array(teamSize) : null;
+        const hasFloor = !!pruneFloor;
+        const strictAboveFloor = !!(pruneFloor && pruneFloor.strict);
 
-        function buildSortedIds() {
-          const res = new Array(teamSize);
-          let i = 0, j = 0, k = 0;
-          while (i < nf && j < slotsLeft) {
-            res[k++] = fixed[i] < chosen[j] ? fixed[i++] : chosen[j++];
-          }
-          while (i < nf) res[k++] = fixed[i++];
-          while (j < slotsLeft) res[k++] = chosen[j++];
-          return res;
-        }
+        let bestM = hasFloor ? pruneFloor.m : 999;
+        let bestS = hasFloor ? pruneFloor.s : -1;
+        let bestA = hasFloor ? pruneFloor.a : -1;
+        let foundImproved = !hasFloor;
+        let evaluatedValid = 0;
+        let topTies = 0;
+        const bestTop = [];
+        const heroCount = new Int32Array(nTroops);
 
-        function addEliteStandard() {
-          for (let i = 0; i < nf; i++) heroCount[fixed[i]]++;
-          for (let i = 0; i < slotsLeft; i++) heroCount[chosen[i]]++;
-        }
-
-        function dfsNoFilter(pos, left, depth, mCnt) {
-          if (left === 0) { pushLeaf(buildSortedIds, ownedInCombo, mCnt, addEliteStandard); return; }
-          const limit = M - left + 1;
-          for (let i = pos; i < limit; i++) {
-            const o = freeO[i], c = freeC[i];
-            counts[o]++; counts[c]++;
-            chosen[depth] = free[i];
-            dfsNoFilter(i + 1, left - 1, depth + 1, mCnt + freeM[i]);
-            counts[o]--; counts[c]--;
-          }
-        }
-
-        function dfsFiltered(pos, left, depth, mCnt) {
-          if (!canSatisfyWith(remAvail, pos, left)) return;
-          if (left === 0) { pushLeaf(buildSortedIds, ownedInCombo, mCnt, addEliteStandard); return; }
-          const limit = M - left + 1;
-          for (let i = pos; i < limit; i++) {
-            const o = freeO[i], c = freeC[i];
-            counts[o]++; counts[c]++;
-            chosen[depth] = free[i];
-            dfsFiltered(i + 1, left - 1, depth + 1, mCnt + freeM[i]);
-            counts[o]--; counts[c]--;
-          }
-        }
-
-        if (hasFilter) dfsFiltered(0, slotsLeft, 0, 0);
-        else dfsNoFilter(0, slotsLeft, 0, 0);
-      }
-
-      if (mode === "pool") {
-        const free = ownedIdxs.slice().sort((a, b) => a - b);
-        runStandard([], free, teamSize);
-      } else if (mode === "pool_sugg") {
-        const pool = ownedIdxs.slice().sort((a, b) => a - b);
-        const outside = [];
-        for (let i = 0; i < troops.length; i++) {
-          if (!ownedSet.has(i)) outside.push(i);
-        }
-        const P = pool.length;
-        const pickPool = teamSize - 1;
-
-        if (P >= teamSize) {
-          runStandard([], pool, teamSize);
-        }
-
-        if (outside.length > 0 && pickPool >= 0 && pickPool <= P) {
-          const poolRemAvail = new Array(P + 1);
-          poolRemAvail[P] = new Int8Array(12);
-          for (let pos = P - 1; pos >= 0; pos--) {
-            const prev = poolRemAvail[pos + 1];
-            const cur = new Int8Array(prev);
-            const pair = troops[pool[pos]];
-            cur[pair[0]]++;
-            cur[pair[1]]++;
-            poolRemAvail[pos] = cur;
-          }
-          const poolO = new Int8Array(P);
-          const poolC = new Int8Array(P);
-          for (let i = 0; i < P; i++) {
-            poolO[i] = troops[pool[i]][0];
-            poolC[i] = troops[pool[i]][1];
-          }
-
-          const pChosen = new Int16Array(pickPool);
-          let curOut = -1;
-          let curOutM = 0;
-
-          function buildPoolSuggIds() {
-            const res = new Array(teamSize);
-            let j = 0, k = 0, inserted = false;
-            while (j < pickPool) {
-              if (!inserted && curOut < pChosen[j]) {
-                res[k++] = curOut;
-                inserted = true;
-              } else {
-                res[k++] = pChosen[j++];
-              }
+        function dfs(pos, left, depth, mCnt) {
+          if (mCnt > bestM) return;
+          if (hasFilter && !canSatisfyWith(lCounts, remAvail[pos], left)) return;
+          if (left === 0) {
+            if (E > 0) {
+              let k = 0;
+              for (let i = 0; i < nf; i++) tmpCombo[k++] = fixed[i];
+              for (let i = 0; i < slotsLeft; i++) tmpCombo[k++] = chosen[i];
+              if (!canAssignEmblems(tmpCombo, lCounts)) return;
             }
-            if (!inserted) res[k++] = curOut;
-            return res;
-          }
-
-          function addElitePoolSugg() {
-            heroCount[curOut]++;
-            for (let i = 0; i < pickPool; i++) heroCount[pChosen[i]]++;
-          }
-
-          function dfsPoolNoFilter(pos, left, depth) {
-            if (left === 0) { pushLeaf(buildPoolSuggIds, pickPool, curOutM, addElitePoolSugg); return; }
-            const limit = P - left + 1;
-            for (let i = pos; i < limit; i++) {
-              const o = poolO[i], c = poolC[i];
-              counts[o]++; counts[c]++;
-              pChosen[depth] = pool[i];
-              dfsPoolNoFilter(i + 1, left - 1, depth + 1);
-              counts[o]--; counts[c]--;
-            }
-          }
-
-          function dfsPoolFiltered(pos, left, depth) {
-            if (!canSatisfyWith(poolRemAvail, pos, left)) return;
-            if (left === 0) { pushLeaf(buildPoolSuggIds, pickPool, curOutM, addElitePoolSugg); return; }
-            const limit = P - left + 1;
-            for (let i = pos; i < limit; i++) {
-              const o = poolO[i], c = poolC[i];
-              counts[o]++; counts[c]++;
-              pChosen[depth] = pool[i];
-              dfsPoolFiltered(i + 1, left - 1, depth + 1);
-              counts[o]--; counts[c]--;
-            }
-          }
-
-          counts.set(bonusCounts);
-          for (let oi = 0; oi < outside.length; oi++) {
-            curOut = outside[oi];
-            curOutM = troopMission[curOut];
-            const pair = troops[curOut];
-            counts[pair[0]]++; counts[pair[1]]++;
-            if (hasFilter) dfsPoolFiltered(0, pickPool, 0);
-            else dfsPoolNoFilter(0, pickPool, 0);
-            counts[pair[0]]--; counts[pair[1]]--;
-          }
-        }
-
-        if (totalValid === 0 && outside.length > 0 && hasFilter) {
-          const allIdxs = [];
-          for (let i = 0; i < troops.length; i++) allIdxs.push(i);
-          runStandard([], allIdxs, 0);
-        }
-      } else {
-        const fixed = ownedIdxs.slice().sort((a, b) => a - b);
-        const free = [];
-        for (let i = 0; i < troops.length; i++) {
-          if (!ownedSet.has(i)) free.push(i);
-        }
-        runStandard(fixed, free, fixed.length);
-      }
-
-      heap.sort((a, b) => (isBetter(a, b) ? -1 : (isBetter(b, a) ? 1 : 0)));
-
-      // Filtrar SOMENTE as melhores combinações (máximo score / prioridade)
-      const bestOnly = heap.filter(item => item.m === bestM && item.s === bestS && item.a === bestA);
-
-      // Análise de peças marcadas que estão atrapalhando atingir um score/prioridade melhor
-      let blockers = [];
-      if (d.analyzeBlockers && ownedIdxs.length > 0 && mode === "include") {
-        const curBestM = totalValid > 0 ? bestM : 999;
-        const curBestS = totalValid > 0 ? bestS : -1;
-        const curBestA = totalValid > 0 ? bestA : -1;
-
-        function evalWithout(dropIdx) {
-          const subOwned = ownedIdxs.filter(x => x !== dropIdx);
-          const subOwnedSet = new Set(subOwned);
-          const fixed = subOwned.slice().sort((a, b) => a - b);
-          const free = [];
-          for (let i = 0; i < troops.length; i++) {
-            if (!subOwnedSet.has(i)) free.push(i);
-          }
-          const slotsLeft = teamSize - fixed.length;
-          const M = free.length;
-          if (slotsLeft < 0 || slotsLeft > M) return { valid: 0, m: 999, s: -1, a: -1, heroCount: null };
-
-          const lCounts = new Int8Array(bonusCounts);
-          const nf = fixed.length;
-          for (let i = 0; i < nf; i++) {
-            const pair = troops[fixed[i]];
-            lCounts[pair[0]]++;
-            lCounts[pair[1]]++;
-          }
-
-          const remAvail = new Array(M + 1);
-          remAvail[M] = new Int8Array(12);
-          for (let pos = M - 1; pos >= 0; pos--) {
-            const prev = remAvail[pos + 1];
-            const cur = new Int8Array(prev);
-            const pair = troops[free[pos]];
-            cur[pair[0]]++;
-            cur[pair[1]]++;
-            remAvail[pos] = cur;
-          }
-
-          const freeO = new Int8Array(M);
-          const freeC = new Int8Array(M);
-          const freeM = new Int8Array(M);
-          for (let i = 0; i < M; i++) {
-            const fIdx = free[i];
-            freeO[i] = troops[fIdx][0];
-            freeC[i] = troops[fIdx][1];
-            freeM[i] = troopMission[fIdx];
-          }
-
-          function canSat(pos, left) {
-            const avail = remAvail[pos];
-            if (isAnd) {
-              let needO = 0, needC = 0;
-              for (let j = 0; j < nDes; j++) {
-                const t = desiredTraits[j];
-                const need = desiredMin - lCounts[t];
-                if (need > 0) {
-                  if (need > left || need > avail[t]) return false;
-                  if (t < 6) needO += need;
-                  else needC += need;
-                }
-              }
-              if (needO > left || needC > left) return false;
-              return true;
-            } else {
-              for (let j = 0; j < nDes; j++) {
-                const t = desiredTraits[j];
-                const need = desiredMin - lCounts[t];
-                if (need <= 0) return true;
-                if (need <= left && need <= avail[t]) return true;
-              }
-              return false;
-            }
-          }
-
-          let bValid = 0, bM = 999, bS = -1, bA = -1;
-          const bHeroCount = new Int32Array(troops.length);
-          const chosen = new Int16Array(slotsLeft);
-
-          function recordLeaf(mCnt) {
-            bValid++;
+            evaluatedValid++;
             let s = 0, a = 0;
             for (let t = 0; t < 12; t++) {
               const ct = lCounts[t];
               s += ptsByCount[ct];
               a += activeByCount[ct];
             }
-            if (mCnt < bM || (mCnt === bM && (s > bS || (s === bS && a > bA)))) {
-              bM = mCnt; bS = s; bA = a;
-              bHeroCount.fill(0);
-              for (let i = 0; i < nf; i++) bHeroCount[fixed[i]]++;
-              for (let i = 0; i < slotsLeft; i++) bHeroCount[chosen[i]]++;
-            } else if (mCnt === bM && s === bS && a === bA) {
-              for (let i = 0; i < nf; i++) bHeroCount[fixed[i]]++;
-              for (let i = 0; i < slotsLeft; i++) bHeroCount[chosen[i]]++;
+            const isBetterLeaf = mCnt < bestM || (mCnt === bestM && (s > bestS || (s === bestS && a > bestA)));
+            const isMatchFloor = hasFloor && !strictAboveFloor && !foundImproved && mCnt === bestM && s === bestS && a === bestA;
+            if (isBetterLeaf || isMatchFloor) {
+              foundImproved = true;
+              bestM = mCnt;
+              bestS = s;
+              bestA = a;
+              topTies = 1;
+              heroCount.fill(0);
+              for (let i = 0; i < nf; i++) heroCount[fixed[i]]++;
+              for (let i = 0; i < slotsLeft; i++) heroCount[chosen[i]]++;
+              if (collectTop) {
+                bestTop.length = 0;
+                bestTop.push({ m: mCnt, s, a, owned: ownedInCombo, ids: buildSortedCombo(fixed, chosen, nf, slotsLeft) });
+              }
+            } else if (foundImproved && mCnt === bestM && s === bestS && a === bestA) {
+              topTies++;
+              for (let i = 0; i < nf; i++) heroCount[fixed[i]]++;
+              for (let i = 0; i < slotsLeft; i++) heroCount[chosen[i]]++;
+              if (collectTop && bestTop.length < topK) {
+                bestTop.push({ m: mCnt, s, a, owned: ownedInCombo, ids: buildSortedCombo(fixed, chosen, nf, slotsLeft) });
+              }
+            }
+            return;
+          }
+
+          if (isStandardLevels && mCnt === bestM && bestS >= 0) {
+            const av = remAvail[pos];
+            const g0 = upperBoundGroup(lCounts, 0, av, left);
+            const g1 = upperBoundGroup(lCounts, 6, av, left);
+            const ubS = (g0 >> 8) + (g1 >> 8);
+            if (ubS < bestS) return;
+            if (tierSa && ubS === bestS) {
+              const ubA = (g0 & 255) + (g1 & 255);
+              if (strictAboveFloor && !foundImproved) {
+                if (ubA <= bestA) return;
+              } else {
+                if (ubA < bestA) return;
+              }
             }
           }
 
-          function dfs(pos, left, depth, mCnt) {
-            if (hasFilter && !canSat(pos, left)) return;
-            if (left === 0) { recordLeaf(mCnt); return; }
-            const limit = M - left + 1;
-            for (let i = pos; i < limit; i++) {
-              const o = freeO[i], c = freeC[i];
-              lCounts[o]++; lCounts[c]++;
-              chosen[depth] = free[i];
-              dfs(i + 1, left - 1, depth + 1, mCnt + freeM[i]);
-              lCounts[o]--; lCounts[c]--;
-            }
+          const limit = M - left + 1;
+          for (let i = pos; i < limit; i++) {
+            const nm = mCnt + freeM[i];
+            if (nm > bestM) break; // free está ordenado: 0...0, 1...1
+            const o = freeO[i], c = freeC[i];
+            lCounts[o]++; lCounts[c]++;
+            chosen[depth] = free[i];
+            dfs(i + 1, left - 1, depth + 1, nm);
+            lCounts[o]--; lCounts[c]--;
           }
-
-          dfs(0, slotsLeft, 0, 0);
-          return { valid: bValid, m: bM, s: bS, a: bA, heroCount: bHeroCount, subOwnedSet };
         }
+
+        dfs(0, slotsLeft, 0, 0);
+
+        const totalValid = (!hasFilter && E === 0)
+          ? nCr(M, slotsLeft)
+          : (foundImproved && topTies > 0 ? Math.max(evaluatedValid, topTies) : 0);
+
+        return {
+          totalValid,
+          foundImproved,
+          bestM: foundImproved ? bestM : 999,
+          bestS: foundImproved ? bestS : -1,
+          bestA: foundImproved ? bestA : -1,
+          topTies: foundImproved ? topTies : 0,
+          bestTop: foundImproved ? bestTop : [],
+          heroCount
+        };
+      }
+
+      let mainRes;
+      let poolSuggStats = null;
+
+      if (mode === "pool") {
+        const pool = ownedIdxs.slice().sort((a, b) => a - b);
+        mainRes = runBnB([], pool, teamSize, ownedSet, true, null);
+
+        if (includePoolSugg && ownedIdxs.length < nTroops) {
+          if (ownedIdxs.length < teamSize) {
+            const free = [];
+            for (let i = 0; i < nTroops; i++) if (!ownedSet.has(i)) free.push(i);
+            const incRes = runBnB(pool, free, pool.length, ownedSet, false, null);
+            poolSuggStats = {
+              bestM: incRes.bestM,
+              bestS: incRes.bestS,
+              bestA: incRes.bestA,
+              eliteTotal: incRes.topTies,
+              heroCount: Array.from(incRes.heroCount),
+              poolBestS: mainRes.bestS,
+              poolBestA: mainRes.bestA
+            };
+          } else {
+            // Somente sugerir heróis externos que MELHOREM ESTRITAMENTE o melhor time já formável com o pool!
+            const outside = [];
+            for (let i = 0; i < nTroops; i++) if (!ownedSet.has(i)) outside.push(i);
+            const sortedOutside = sortFreeByMission(outside, null);
+            const psHeroCount = new Int32Array(nTroops);
+            let psBestM = mainRes.totalValid > 0 ? mainRes.bestM : 999;
+            let psBestS = mainRes.totalValid > 0 ? mainRes.bestS : -1;
+            let psBestA = mainRes.totalValid > 0 ? mainRes.bestA : -1;
+            let psEliteTotal = 0;
+            let psFoundAny = false;
+
+            const curFloor = mainRes.totalValid > 0
+              ? { m: psBestM, s: psBestS, a: psBestA, strict: true }
+              : null;
+
+            for (let oi = 0; oi < sortedOutside.length; oi++) {
+              const outIdx = sortedOutside[oi];
+              const outM = troopMission[outIdx];
+              if (curFloor && outM > curFloor.m) continue;
+              // Como runBnB calcula mCnt apenas em free, passamos fixed=[outIdx] e subtraímos outM do piso
+              const subFloor = curFloor
+                ? { m: psBestM - outM, s: psBestS, a: psBestA, strict: !psFoundAny }
+                : null;
+              if (subFloor && subFloor.m < 0) continue;
+
+              const candRes = runBnB([outIdx], pool, teamSize - 1, ownedSet, false, subFloor);
+              if (!candRes.foundImproved || candRes.topTies === 0) continue;
+
+              const realM = candRes.bestM + outM;
+              const isBetter = !psFoundAny
+                || realM < psBestM
+                || (realM === psBestM && (candRes.bestS > psBestS || (candRes.bestS === psBestS && candRes.bestA > psBestA)));
+
+              if (isBetter) {
+                psFoundAny = true;
+                psBestM = realM;
+                psBestS = candRes.bestS;
+                psBestA = candRes.bestA;
+                psEliteTotal = candRes.topTies;
+                psHeroCount.fill(0);
+                for (let hi = 0; hi < nTroops; hi++) psHeroCount[hi] = candRes.heroCount[hi];
+              } else if (psFoundAny && realM === psBestM && candRes.bestS === psBestS && candRes.bestA === psBestA) {
+                psEliteTotal += candRes.topTies;
+                for (let hi = 0; hi < nTroops; hi++) psHeroCount[hi] += candRes.heroCount[hi];
+              }
+            }
+
+            poolSuggStats = {
+              bestM: psFoundAny ? psBestM : (mainRes.totalValid > 0 ? mainRes.bestM : 999),
+              bestS: psFoundAny ? psBestS : mainRes.bestS,
+              bestA: psFoundAny ? psBestA : mainRes.bestA,
+              eliteTotal: psFoundAny ? psEliteTotal : 0,
+              heroCount: Array.from(psHeroCount),
+              poolBestS: mainRes.bestS,
+              poolBestA: mainRes.bestA
+            };
+          }
+        }
+      } else {
+        const fixed = ownedIdxs.slice().sort((a, b) => a - b);
+        const free = [];
+        for (let i = 0; i < nTroops; i++) if (!ownedSet.has(i)) free.push(i);
+        mainRes = runBnB(fixed, free, fixed.length, ownedSet, true, null);
+      }
+
+      // Análise de peças marcadas que estão atrapalhando atingir condição estritamente melhor
+      let blockers = [];
+      if (d.analyzeBlockers && ownedIdxs.length > 0 && mode === "include") {
+        const curBestM = mainRes.totalValid > 0 ? mainRes.bestM : 999;
+        const curBestS = mainRes.totalValid > 0 ? mainRes.bestS : -1;
+        const curBestA = mainRes.totalValid > 0 ? mainRes.bestA : -1;
 
         for (let oi = 0; oi < ownedIdxs.length; oi++) {
           const candidateIdx = ownedIdxs[oi];
-          const alt = evalWithout(candidateIdx);
-          if (alt.valid === 0) continue;
+          const subOwned = ownedIdxs.filter(x => x !== candidateIdx).sort((a, b) => a - b);
+          const subOwnedSet = new Set(subOwned);
+          const free = [];
+          for (let i = 0; i < nTroops; i++) {
+            // Exclui candidateIdx de free: mantê-lo nunca poderia superar o DFS principal
+            if (!subOwnedSet.has(i) && i !== candidateIdx) free.push(i);
+          }
 
-          // Verifica se remover essa tropa melhora a viabilidade, o score (s) ou o desempate (a / missões)
-          const unlocksValid = (totalValid === 0 && alt.valid > 0);
-          const improvesScore = (totalValid > 0 && (alt.s > curBestS || (alt.s === curBestS && alt.a > curBestA)));
-          const avoidsMission = (totalValid > 0 && alt.m < curBestM && alt.s >= curBestS);
+          const floor = mainRes.totalValid > 0
+            ? { m: curBestM, s: curBestS, a: curBestA, strict: true }
+            : null;
+          const alt = runBnB(subOwned, free, subOwned.length, subOwnedSet, false, floor);
+          if (!alt.foundImproved || alt.topTies === 0) continue;
 
-          if (unlocksValid || improvesScore || avoidsMission) {
-            // Encontrar o melhor substituto sugerido
+          const unlocksValid = (mainRes.totalValid === 0 && alt.totalValid > 0);
+          const avoidsMission = (mainRes.totalValid > 0 && alt.bestM < curBestM && alt.bestS >= curBestS);
+          const improvesScore = (mainRes.totalValid > 0 && alt.bestM === curBestM && alt.bestS > curBestS);
+          const improvesActives = (mainRes.totalValid > 0 && alt.bestM === curBestM && alt.bestS === curBestS && alt.bestA > curBestA);
+
+          if (unlocksValid || avoidsMission || improvesScore || improvesActives) {
             let bestRepIdx = -1;
             let bestRepCount = -1;
-            for (let ti = 0; ti < troops.length; ti++) {
-              if (ti === candidateIdx || alt.subOwnedSet.has(ti)) continue;
+            for (let ti = 0; ti < nTroops; ti++) {
+              if (ti === candidateIdx || subOwnedSet.has(ti)) continue;
               const cnt = alt.heroCount[ti] || 0;
               if (cnt > 0) {
                 const curM = bestRepIdx >= 0 ? troopMission[bestRepIdx] : 1;
                 const candM = troopMission[ti];
-                if (candM < curM || (candM === curM && cnt > bestRepCount)) {
+                if (cnt > bestRepCount || (cnt === bestRepCount && candM < curM)) {
                   bestRepIdx = ti;
                   bestRepCount = cnt;
                 }
@@ -1211,42 +1429,46 @@ function createRecommenderWorkerSource() {
 
             blockers.push({
               heroIdx: candidateIdx,
-              newM: alt.m,
-              newS: alt.s,
-              newA: alt.a,
+              newM: alt.bestM,
+              newS: alt.bestS,
+              newA: alt.bestA,
               oldS: curBestS,
               oldA: curBestA,
               unlocksValid,
               improvesScore,
+              improvesActives,
               avoidsMission,
               replacementIdx: bestRepIdx
             });
           }
         }
 
+        // Mesmo comparador oficial (m ASC, s DESC, a DESC)
         blockers.sort((x, y) => {
+          if (x.newM !== y.newM) return x.newM - y.newM;
           if (y.newS !== x.newS) return y.newS - x.newS;
-          if (y.newA !== x.newA) return y.newA - x.newA;
-          return x.newM - y.newM;
+          return y.newA - x.newA;
         });
       }
 
       const elapsedMs = Math.round(performance.now() - t0);
       self.postMessage({
         jobId: d.jobId,
-        totalValid,
-        bestM,
-        bestS,
-        bestA,
-        topTies,
-        top: bestOnly,
+        totalValid: mainRes.totalValid,
+        bestM: mainRes.bestM,
+        bestS: mainRes.bestS,
+        bestA: mainRes.bestA,
+        topTies: mainRes.topTies,
+        top: mainRes.bestTop,
         blockers,
         suggestStats: {
-          bestS: eliteBestS,
-          bestA: eliteBestA,
-          eliteTotal,
-          heroCount: Array.from(heroCount)
+          bestM: mainRes.bestM,
+          bestS: mainRes.bestS,
+          bestA: mainRes.bestA,
+          eliteTotal: mainRes.topTies,
+          heroCount: Array.from(mainRes.heroCount)
         },
+        poolSuggStats,
         elapsedMs
       });
     };
@@ -1258,10 +1480,7 @@ function cancelRecommenderSearch() {
   recommenderAutoTimer = null;
   recommenderJobId++;
   terminateRecommenderWorker();
-  recommenderSuggJobId++;
-  terminateRecommenderSuggWorker();
   state.recommender.isSearching = false;
-  state.recommender.isSuggSearching = false;
   renderRecommenderControls();
   renderRecommenderResults();
   showToast("Busca cancelada.");
@@ -1269,10 +1488,12 @@ function cancelRecommenderSearch() {
 
 function buildRecommenderPayload(jobId, mode, extra = {}) {
   const r = state.recommender;
+  const unlockedSet = getUnlockedMissionSet();
   return {
     jobId,
     troops: TROOPS.map(t => [REC_TRAIT_IDX[t.origin], REC_TRAIT_IDX[t.cls]]),
-    troopMission: TROOPS.map(t => t.mission ? 1 : 0),
+    troopMission: TROOPS.map(t => isTroopMissionLocked(t, unlockedSet) ? 1 : 0),
+    emblemTraitIdxs: (r.emblemTraits || []).map(tid => REC_TRAIT_IDX[tid]).filter(i => i !== undefined),
     teamSize: r.teamSize,
     ownedIdxs: r.ownedIds.map(id => REC_TROOP_IDX[id]).filter(i => i !== undefined),
     mode,
@@ -1294,92 +1515,13 @@ function buildRecommenderSnapshotMeta(mode) {
     mode,
     ownedSnapshot: [...r.ownedIds],
     desiredTraitsSnapshot: [...r.desiredTraits],
+    unlockedMissionSnapshot: [...(r.unlockedMissionIds || [])],
+    emblemTraitsSnapshot: [...(r.emblemTraits || [])],
     traitMin: r.traitMin,
     traitLogic: r.traitLogic,
     bonusCountsSnapshot: computeRecommenderBonusVector(),
     bonusBadgesSnapshot: getRecommenderBonusBadges()
   };
-}
-
-function runRecommenderSuggestionsSearch() {
-  const r = state.recommender;
-  if (r.mode !== "pool") return;
-
-  if (r.ownedIds.length >= TROOPS.length) {
-    recommenderSuggJobId++;
-    terminateRecommenderSuggWorker();
-    r.isSuggSearching = false;
-    r.suggStale = false;
-    r.suggResult = null;
-    r.localSuggestions = null;
-    renderRecommenderSuggestions();
-    return;
-  }
-
-  const suggKey = getRecommenderSuggCacheKey();
-  if (recommenderCache.has(suggKey)) {
-    terminateRecommenderSuggWorker();
-    recommenderSuggJobId++;
-    const cached = recommenderCache.get(suggKey);
-    setRecommenderCache(suggKey, cached);
-
-    r.isSuggSearching = false;
-    r.suggStale = false;
-    r.localSuggestions = null;
-    r.suggResult = { ...cached, fromCache: true };
-    if (!recommenderTapTimer) renderRecommenderSuggestions();
-    return;
-  }
-
-  terminateRecommenderSuggWorker();
-  const myJobId = ++recommenderSuggJobId;
-  r.isSuggSearching = true;
-  if (!recommenderTapTimer) renderRecommenderSuggestions();
-
-  const suggMode = r.ownedIds.length >= r.teamSize ? "pool_sugg" : "include";
-  const payload = buildRecommenderPayload(myJobId, suggMode);
-  const snapshotMeta = buildRecommenderSnapshotMeta(suggMode);
-
-  try {
-    const blob = new Blob([createRecommenderWorkerSource()], { type: "application/javascript" });
-    recommenderSuggWorkerUrl = URL.createObjectURL(blob);
-    recommenderSuggWorker = new Worker(recommenderSuggWorkerUrl);
-
-    recommenderSuggWorker.onmessage = (ev) => {
-      const res = ev.data;
-      if (!res || res.jobId !== recommenderSuggJobId) return;
-      terminateRecommenderSuggWorker();
-
-      const suggData = computeSuggestionsFromStats(res.suggestStats, snapshotMeta.ownedSnapshot, false);
-      const entry = {
-        ...res,
-        ...snapshotMeta,
-        suggestStats: res.suggestStats,
-        suggestions: suggData ? suggData.items : [],
-        fromCache: false
-      };
-      setRecommenderCache(suggKey, entry);
-
-      r.isSuggSearching = false;
-      r.suggStale = false;
-      r.localSuggestions = null;
-      r.suggResult = entry;
-      if (!recommenderTapTimer) renderRecommenderSuggestions();
-    };
-
-    recommenderSuggWorker.onerror = () => {
-      if (myJobId !== recommenderSuggJobId) return;
-      terminateRecommenderSuggWorker();
-      r.isSuggSearching = false;
-      if (!recommenderTapTimer) renderRecommenderSuggestions();
-    };
-
-    recommenderSuggWorker.postMessage(payload);
-  } catch (_) {
-    terminateRecommenderSuggWorker();
-    r.isSuggSearching = false;
-    if (!recommenderTapTimer) renderRecommenderSuggestions();
-  }
 }
 
 export function runRecommenderSearch(opts = {}) {
@@ -1390,17 +1532,8 @@ export function runRecommenderSearch(opts = {}) {
   const isAuto = !!(opts && opts.auto);
   const validation = getRecommenderValidation();
 
-  if (r.mode === "include") {
-    recommenderSuggJobId++;
-    terminateRecommenderSuggWorker();
-    r.isSuggSearching = false;
-    r.suggStale = false;
-  } else {
-    runRecommenderSuggestionsSearch();
-  }
-
   if (validation) {
-    terminateRecommenderWorker();
+    if (workerBusySince) terminateRecommenderWorker();
     r.isSearching = false;
     renderRecommenderControls();
     renderRecommenderResults();
@@ -1410,73 +1543,47 @@ export function runRecommenderSearch(opts = {}) {
 
   const cacheKey = getRecommenderCacheKey();
   if (recommenderCache.has(cacheKey)) {
-    terminateRecommenderWorker();
     recommenderJobId++;
+    activeJobMeta = null;
     const cached = recommenderCache.get(cacheKey);
     setRecommenderCache(cacheKey, cached);
 
     r.isSearching = false;
     r.hasSearched = true;
     r.stale = false;
-    if (r.mode === "include") r.localSuggestions = null;
+    r.localSuggestions = null;
     r.visibleCount = RECOMMENDER_PAGE_SIZE;
     r.lastResult = { ...cached, fromCache: true };
     renderRecommenderControls();
     renderRecommenderResults();
+    if (recommenderTapTimer) {
+      clearTimeout(recommenderTapTimer);
+      recommenderTapTimer = null;
+      renderRecommenderSuggestions();
+    }
     return;
   }
 
-  terminateRecommenderWorker();
+  if (workerBusySince && (Date.now() - workerBusySince > REC_WORKER_PREEMPT_MS)) {
+    terminateRecommenderWorker();
+  }
   const myJobId = ++recommenderJobId;
   r.isSearching = true;
   r.hasSearched = true;
   renderRecommenderControls();
   renderRecommenderResults();
 
-  const payload = buildRecommenderPayload(myJobId, r.mode, { analyzeBlockers: true });
+  const payload = buildRecommenderPayload(myJobId, r.mode, {
+    analyzeBlockers: r.mode === "include",
+    includePoolSugg: r.mode === "pool"
+  });
   const snapshotMeta = buildRecommenderSnapshotMeta(r.mode);
 
   try {
-    const blob = new Blob([createRecommenderWorkerSource()], { type: "application/javascript" });
-    recommenderWorkerUrl = URL.createObjectURL(blob);
-    recommenderWorker = new Worker(recommenderWorkerUrl);
-
-    recommenderWorker.onmessage = (ev) => {
-      const res = ev.data;
-      if (!res || res.jobId !== recommenderJobId) return;
-      terminateRecommenderWorker();
-
-      const suggData = snapshotMeta.mode === "include"
-        ? computeSuggestionsFromStats(res.suggestStats, snapshotMeta.ownedSnapshot, false)
-        : null;
-      const entry = {
-        ...res,
-        ...snapshotMeta,
-        suggestStats: res.suggestStats,
-        suggestions: suggData ? suggData.items : [],
-        fromCache: false
-      };
-      setRecommenderCache(cacheKey, entry);
-
-      r.isSearching = false;
-      r.stale = false;
-      if (r.mode === "include") r.localSuggestions = null;
-      r.visibleCount = RECOMMENDER_PAGE_SIZE;
-      r.lastResult = entry;
-      renderRecommenderControls();
-      renderRecommenderResults();
-    };
-
-    recommenderWorker.onerror = () => {
-      if (myJobId !== recommenderJobId) return;
-      terminateRecommenderWorker();
-      r.isSearching = false;
-      renderRecommenderControls();
-      renderRecommenderResults();
-      showToast("Erro ao calcular combinações.");
-    };
-
-    recommenderWorker.postMessage(payload);
+    const worker = getOrCreateRecommenderWorker();
+    activeJobMeta = { cacheKey, snapshotMeta };
+    workerBusySince = Date.now();
+    worker.postMessage(payload);
   } catch (_) {
     terminateRecommenderWorker();
     r.isSearching = false;
@@ -1529,15 +1636,34 @@ function buildAutoPositionedUnits(ids) {
   return units;
 }
 
-// Equipa, na ordem, os emblemas configurados no recomendador nas unidades dadas.
+// Equipa os emblemas configurados apenas em tropas que ainda NÃO possuem aquele atributo (1 por tropa).
 function equipEmblems(units) {
-  const queue = [...(state.recommender.emblemTraits || [])];
-  for (const u of units) {
-    if (!queue.length) break;
-    const grantTrait = queue.shift();
-    const eqObj = EQUIPMENT.find(e => e.tier === 2 && e.traitGrant === grantTrait);
-    if (eqObj) u.equip = eqObj.id;
+  const embTraits = (state.recommender.emblemTraits || []).filter(tid => TRAIT_MAP[tid]);
+  if (!embTraits.length || !units.length) return;
+  const used = new Array(units.length).fill(false);
+
+  function assign(ei) {
+    if (ei === embTraits.length) return true;
+    const grantTrait = embTraits[ei];
+    for (let ui = 0; ui < units.length; ui++) {
+      if (used[ui]) continue;
+      const u = units[ui];
+      const t = TROOP_MAP[u.id];
+      if (!t || u.equip) continue;
+      if (t.origin !== grantTrait && t.cls !== grantTrait) {
+        used[ui] = true;
+        if (assign(ei + 1)) {
+          const eqObj = EQUIPMENT.find(e => e.tier === 2 && e.traitGrant === grantTrait);
+          if (eqObj) u.equip = eqObj.id;
+          return true;
+        }
+        used[ui] = false;
+      }
+    }
+    return false;
   }
+
+  assign(0);
 }
 
 function applyRecommendationToBoard(ids, rankNum) {
@@ -1590,10 +1716,11 @@ function copyRecommendation(ids, rankNum, s, a) {
   equipEmblems(units);
   const boardObj = unitsArrayToBoard(units);
   const r = state.recommender;
+  const extraTraits = r.dummyEnabled ? [r.dummyOrigin, r.dummyClass].filter(Boolean) : null;
   const dummyTxt = r.dummyEnabled
     ? ` + Dummy (${TRAIT_MAP[r.dummyOrigin]?.name || ""}/${TRAIT_MAP[r.dummyClass]?.name || ""})`
     : "";
-  copyBuildText(boardObj, `Recomendação #${rankNum} (s=${s}, a=${a})${dummyTxt}`, state.rulerId, state.modifierId);
+  copyBuildText(boardObj, `Recomendação #${rankNum} (s=${s}, a=${a})${dummyTxt}`, state.rulerId, state.modifierId, extraTraits);
 }
 
 function formatSuggestStripTitle(hasOwned, eliteTotal, isAllTied = false) {
@@ -1677,10 +1804,123 @@ export function handleViewportResize() {
   }
 }
 
+function renderRecommenderCurrentSynergies() {
+  const wrap = document.getElementById("recCurrentSynergies");
+  if (!wrap) return;
+  const r = state.recommender;
+  const ownedIdxs = r.ownedIds.map(id => REC_TROOP_IDX[id]).filter(i => i !== undefined);
+  const bonusVec = computeRecommenderBonusVector();
+  const hasBonus = bonusVec.some(v => v > 0);
+  if (!ownedIdxs.length && !hasBonus) {
+    wrap.classList.add("is-empty");
+    wrap.innerHTML = "";
+    return;
+  }
+
+  const counts = computeComboTraitCounts(ownedIdxs, bonusVec);
+  const entries = [];
+  for (let ti = 0; ti < 12; ti++) {
+    const cnt = counts[ti] || 0;
+    if (cnt <= 0) continue;
+    const meta = REC_ALL_TRAITS[ti];
+    const hasExt = (bonusVec[ti] || 0) > 0;
+    let status = "prog";
+    let prio = 4;
+    let label = `${cnt}/2`;
+    if (cnt === 3) {
+      status = "near";
+      prio = 1;
+      label = "3/4";
+    } else if (cnt === 1) {
+      status = "near";
+      prio = 2;
+      label = "1/2";
+    } else if (cnt >= 4) {
+      status = "lv4";
+      prio = 3;
+      label = `${cnt}✓`;
+    } else if (cnt === 2) {
+      status = "lv2";
+      prio = 4;
+      label = "2/4";
+    }
+    entries.push({ meta, cnt, hasExt, status, prio, label });
+  }
+
+  if (!entries.length) {
+    wrap.classList.add("is-empty");
+    wrap.innerHTML = "";
+    return;
+  }
+
+  entries.sort((a, b) => (a.prio - b.prio) || (b.cnt - a.cnt) || a.meta.name.localeCompare(b.meta.name, "pt-BR"));
+  wrap.classList.remove("is-empty");
+  wrap.innerHTML = entries.map(e =>
+    `<span class="rec-csyn-pill is-${e.status}" title="${escapeHtml(e.meta.name)}: ${e.cnt}${e.hasExt ? " (inclui bônus)" : ""}">${e.meta.icon} ${escapeHtml(e.meta.name)}${e.hasExt ? "⁺" : ""} <strong>${e.label}</strong></span>`
+  ).join("");
+}
+
+function pinRecommenderComp(ids) {
+  if (!Array.isArray(ids) || !ids.length) return;
+  const r = state.recommender;
+  const troopIds = ids.map(idx => (typeof idx === "number" ? TROOPS[idx]?.id : idx)).filter(id => TROOP_MAP[id]);
+  if (!troopIds.length) return;
+  const same = Array.isArray(r.pinnedCompIds)
+    && r.pinnedCompIds.length === troopIds.length
+    && r.pinnedCompIds.every(id => troopIds.includes(id));
+
+  pushRecommenderHistory(same ? "Soltar Plano A" : "Fixar Plano A");
+  r.pinnedCompIds = same ? null : troopIds;
+  if (!same && r.compact) {
+    r.compactShowComps = false;
+    syncRecommenderCompactShell();
+  }
+  saveRecommenderStorage();
+  renderRecommenderSuggestions();
+  if (r.compactShowComps || !r.compact) renderRecommenderResults({ skipSuggestions: true });
+  showToast(same ? "Modo livre ativado." : "📌 Plano A fixado na faixa superior!", "Desfazer", undoRecommender);
+}
+
+function cyclePinnedComp() {
+  const r = state.recommender;
+  const res = r.lastResult;
+  if (!res || !Array.isArray(res.top) || !res.top.length) {
+    showToast("Sem outras comps no topo para alternar.");
+    return;
+  }
+  const ownedSet = new Set(r.ownedIds);
+  const candidates = res.top
+    .map(c => c.ids.map(idx => TROOPS[idx]?.id).filter(Boolean))
+    .filter(ids => r.mode !== "include" || r.ownedIds.every(oid => ids.includes(oid)));
+
+  if (!candidates.length) {
+    showToast("Nenhuma comp alternativa compatível.");
+    return;
+  }
+
+  const curKey = Array.isArray(r.pinnedCompIds) ? [...r.pinnedCompIds].sort().join(",") : "";
+  const curIdx = candidates.findIndex(ids => [...ids].sort().join(",") === curKey);
+  const nextIds = candidates[(curIdx + 1) % candidates.length];
+  if ([...nextIds].sort().join(",") === curKey) {
+    showToast("Só há esta comp no topo.");
+    return;
+  }
+
+  pushRecommenderHistory("Alternar plano");
+  r.pinnedCompIds = nextIds;
+  saveRecommenderStorage();
+  renderRecommenderSuggestions();
+  if (r.compactShowComps || !r.compact) renderRecommenderResults({ skipSuggestions: true });
+  const miss = nextIds.filter(id => !ownedSet.has(id)).length;
+  showToast(`⇄ Plano alterado (${miss ? `faltam ${miss}` : "completo"})`, "Desfazer", undoRecommender);
+}
+
 function renderRecommenderCompactUI() {
   const r = state.recommender;
   const infoEl = document.getElementById("recCompactInfo");
   const undoEl = document.getElementById("btnRecCompactUndo");
+  const newMatchCompactEl = document.getElementById("btnRecCompactNewMatch");
+  const newMatchEl = document.getElementById("btnRecNewMatch");
   const exitEl = document.getElementById("btnRecExitCompact");
   const ownedEl = document.getElementById("recCompactOwned");
   const btnHeroes = document.getElementById("btnRecAccHeroes");
@@ -1691,14 +1931,31 @@ function renderRecommenderCompactUI() {
   if (infoEl) {
     const suggData = getCurrentSuggestionData();
     let scoreVal = -1;
-    if (suggData && typeof suggData.bestS === "number" && suggData.bestS >= 0) {
-      scoreVal = suggData.bestS;
-    } else if (r.lastResult && r.lastResult.totalValid > 0 && typeof r.lastResult.bestS === "number") {
+    if (r.lastResult && r.lastResult.totalValid > 0 && typeof r.lastResult.bestS === "number") {
       scoreVal = r.lastResult.bestS;
+    } else if (suggData && typeof suggData.bestS === "number" && suggData.bestS >= 0) {
+      scoreVal = suggData.bestS;
     }
     const scoreTxt = scoreVal >= 0 ? String(scoreVal) : "—";
-    const poolSuffix = r.mode === "pool" ? " • Pool" : "";
-    infoEl.textContent = `Score ${scoreTxt} • ${r.ownedIds.length}/${r.teamSize}${poolSuffix}`;
+    const ctxExtras = [];
+    const ruler = state.rulerId ? RULER_MAP[state.rulerId] : null;
+    if (ruler && ruler.traitBonus && TRAIT_MAP[ruler.traitBonus]) ctxExtras.push(`+${TRAIT_MAP[ruler.traitBonus].icon}`);
+    if (r.dummyEnabled) ctxExtras.push("🪆");
+    if (r.emblemTraits && r.emblemTraits.length) ctxExtras.push(`+${r.emblemTraits.length}E`);
+    if (r.unlockedMissionIds && r.unlockedMissionIds.length) ctxExtras.push(`🔓${r.unlockedMissionIds.length}`);
+    if (r.mode === "pool") ctxExtras.push("Pool");
+    const extraSuffix = ctxExtras.length ? ` • ${ctxExtras.join(" ")}` : "";
+    infoEl.textContent = `S${scoreTxt} • ${r.ownedIds.length}/${r.teamSize}${extraSuffix}`;
+  }
+
+  const canNewMatch = hasActiveMatchState();
+  if (newMatchCompactEl) {
+    newMatchCompactEl.disabled = !canNewMatch;
+    newMatchCompactEl.classList.toggle("is-stale-session", !!r.isStaleSession && canNewMatch);
+  }
+  if (newMatchEl) {
+    newMatchEl.disabled = !canNewMatch;
+    newMatchEl.classList.toggle("is-stale-session", !!r.isStaleSession && canNewMatch);
   }
 
   if (undoEl) {
@@ -1708,7 +1965,7 @@ function renderRecommenderCompactUI() {
   }
 
   if (exitEl) {
-    exitEl.textContent = window.innerWidth >= 300 ? "⤡ Normal" : "⤡";
+    exitEl.textContent = window.innerWidth >= 360 ? "⤡ Normal" : "⤡";
   }
 
   const compactSearchBtn = document.getElementById("btnRecCompactSearch");
@@ -1747,6 +2004,8 @@ function renderRecommenderCompactUI() {
     }
   }
 
+  renderRecommenderCurrentSynergies();
+
   if (btnHeroes) {
     btnHeroes.classList.toggle("open", !!r.compactShowHeroes);
     btnHeroes.setAttribute("aria-expanded", r.compactShowHeroes ? "true" : "false");
@@ -1756,10 +2015,12 @@ function renderRecommenderCompactUI() {
   if (btnContext) {
     const ruler = state.rulerId ? RULER_MAP[state.rulerId] : null;
     const embCount = (r.emblemTraits || []).length;
+    const misCount = (r.unlockedMissionIds || []).length;
     const parts = [`T${r.teamSize}`];
     if (ruler && ruler.traitBonus) parts.push(ruler.icon);
     if (r.dummyEnabled) parts.push("🪆");
     if (embCount > 0) parts.push(`+${embCount}E`);
+    if (misCount > 0) parts.push(`🔓${misCount}`);
     btnContext.classList.toggle("open", !!r.compactShowContext);
     btnContext.setAttribute("aria-expanded", r.compactShowContext ? "true" : "false");
     btnContext.textContent = r.compactShowContext ? "▴ Setup" : `⚙ ${parts.join("•")}`;
@@ -1789,13 +2050,13 @@ function renderRecommenderSuggestions() {
 
   const r = state.recommender;
   const ownedSet = new Set(r.ownedIds);
+  const unlockedSet = getUnlockedMissionSet();
   const hasOwned = r.ownedIds.length > 0;
   const isInclude = r.mode === "include";
   const isPendingAuto = !!recommenderAutoTimer;
-  const isLoading = (isInclude ? r.isSearching : r.isSuggSearching) || isPendingAuto;
-  const isStale = isInclude ? r.stale : r.suggStale;
+  const isLoading = r.isSearching || isPendingAuto;
+  const isStale = r.stale;
   const useTwoColCompact = r.compact || window.innerWidth < 360;
-  const maxChips = r.compact ? (r.suggestLimit === 4 ? 4 : 8) : REC_SUGGEST_COUNT;
   const fmt = (n) => n.toLocaleString("pt-BR");
 
   const undoBtnHtml = (!r.compact && r.undoStack.length > 0)
@@ -1805,17 +2066,12 @@ function renderRecommenderSuggestions() {
   const bindHeaderActions = () => {
     const undoBtn = document.getElementById("btnRecSuggUndo");
     if (undoBtn) undoBtn.addEventListener("click", undoRecommender);
-    const toggleLimBtn = document.getElementById("btnRecToggleSuggestLimit");
-    if (toggleLimBtn) {
-      toggleLimBtn.addEventListener("click", () => {
-        state.recommender.suggestLimit = state.recommender.suggestLimit === 4 ? 8 : 4;
-        saveRecommenderStorage();
+    const toggleAllBtn = document.getElementById("btnRecToggleSuggestAll");
+    if (toggleAllBtn) {
+      toggleAllBtn.addEventListener("click", () => {
+        state.recommender.showAllSuggestions = !state.recommender.showAllSuggestions;
         renderRecommenderSuggestions();
       });
-    }
-    const manualCalcBtn = document.getElementById("btnRecSuggManualCalc");
-    if (manualCalcBtn) {
-      manualCalcBtn.addEventListener("click", () => runRecommenderSearch({ auto: false }));
     }
     const fixExcessBtn = document.getElementById("btnRecSuggFixExcess");
     if (fixExcessBtn) {
@@ -1823,6 +2079,25 @@ function renderRecommenderSuggestions() {
         pushRecommenderHistory("Trocar modo para Pool");
         state.recommender.mode = "pool";
         markRecommenderDirty({ preserveUndo: true });
+      });
+    }
+    const unpinBtn = document.getElementById("btnRecUnpinComp");
+    if (unpinBtn) {
+      unpinBtn.addEventListener("click", () => {
+        pushRecommenderHistory("Soltar Plano A");
+        state.recommender.pinnedCompIds = null;
+        saveRecommenderStorage();
+        renderRecommenderSuggestions();
+        if (r.compactShowComps || !r.compact) renderRecommenderResults({ skipSuggestions: true });
+      });
+    }
+    const cycleBtn = document.getElementById("btnRecCyclePinned");
+    if (cycleBtn) cycleBtn.addEventListener("click", cyclePinnedComp);
+    const pinTopBtn = document.getElementById("btnRecPinTopResult");
+    if (pinTopBtn) {
+      pinTopBtn.addEventListener("click", () => {
+        const topItem = r.lastResult && r.lastResult.top && r.lastResult.top[0];
+        if (topItem) pinRecommenderComp(topItem.ids);
       });
     }
   };
@@ -1840,6 +2115,96 @@ function renderRecommenderSuggestions() {
     renderRecommenderCompactUI();
   };
 
+  // MODO PLANO A FIXADO (FEAT-04)
+  if (Array.isArray(r.pinnedCompIds) && r.pinnedCompIds.length > 0) {
+    const pinnedIdxs = r.pinnedCompIds.map(id => REC_TROOP_IDX[id]).filter(i => i !== undefined);
+    const bonusVec = computeRecommenderBonusVector();
+    const pinnedCounts = computeComboTraitCounts(pinnedIdxs, bonusVec);
+    let pinnedScore = 0;
+    let pinnedActives = 0;
+    for (let ti = 0; ti < 12; ti++) {
+      const p = computeTraitPts(pinnedCounts[ti]);
+      pinnedScore += p;
+      if (p > 0) pinnedActives++;
+    }
+    const missingIds = r.pinnedCompIds.filter(id => !ownedSet.has(id));
+    const diverged = isInclude && r.ownedIds.some(id => !r.pinnedCompIds.includes(id));
+    const betterAvailable = Boolean(
+      r.lastResult && !r.stale && r.lastResult.totalValid > 0 &&
+      (r.lastResult.bestS > pinnedScore || (r.lastResult.bestS === pinnedScore && r.lastResult.bestA > pinnedActives))
+    );
+    const ownedIdxs = r.ownedIds.map(id => REC_TROOP_IDX[id]).filter(i => i !== undefined);
+    const curCounts = computeComboTraitCounts(ownedIdxs, bonusVec);
+    const betterBtnHtml = betterAvailable
+      ? `<button type="button" class="mini-btn rec-pin-better-btn" id="btnRecPinTopResult" title="Mudar para melhor score">↑ S${r.lastResult.bestS}</button>`
+      : "";
+    const statusTxt = missingIds.length ? `faltam ${missingIds.length}` : "✓ Completo";
+
+    strip.style.display = "block";
+    strip.classList.remove("is-loading", "is-stale");
+
+    if (diverged) {
+      strip.innerHTML = `
+        <div class="rec-sugg-head">
+          <span class="rec-sugg-title">📌 Plano A (S${pinnedScore}•${pinnedActives}a) · ⚠ Divergiu</span>
+          <span class="rec-sugg-head-right">
+            <button type="button" class="mini-btn rec-sugg-ctrl" id="btnRecUnpinComp">Livre</button>
+            ${r.lastResult && r.lastResult.top && r.lastResult.top[0] ? `<button type="button" class="mini-btn rec-sugg-ctrl" id="btnRecPinTopResult">Novo #1</button>` : ""}
+          </span>
+        </div>
+        <div class="rec-sugg-complete has-blockers"><span>Você comprou um herói fora do Plano A.</span></div>
+      `;
+      bindHeaderActions();
+      renderRecommenderCompactUI();
+      return;
+    }
+
+    const chipsHtml = missingIds.map(id => {
+      const idx = REC_TROOP_IDX[id];
+      const t = TROOPS[idx];
+      if (!t) return "";
+      const impact = computeHeroImmediateImpact(idx, curCounts);
+      const isLocked = isTroopMissionLocked(t, unlockedSet);
+      const displayName = useTwoColCompact ? t.name : t.short;
+      return `
+        <button type="button" class="rec-sugg-chip is-pinned-chip${isLocked ? " is-mission" : ""}" data-sugg-tid="${t.id}" aria-label="${escapeHtml(t.name)} — ${escapeHtml(impact.reasonText)}${isLocked ? " (Missão bloqueada)" : ""}">
+          <span class="rec-sugg-top">
+            <span class="rec-sugg-top-left">
+              <span class="rec-sugg-ico" aria-hidden="true">${t.icon}</span>
+            </span>
+            <span class="rec-sugg-pct">${isLocked ? "🔒" : "📌"}</span>
+          </span>
+          <span class="rec-sugg-bot">
+            <span class="rec-sugg-name">${escapeHtml(displayName)}</span>
+            <span class="rec-sugg-traits">${impact.reasonHtml}</span>
+          </span>
+        </button>
+      `;
+    }).join("");
+
+    strip.innerHTML = `
+      <div class="rec-sugg-head">
+        <span class="rec-sugg-title">📌 Plano A (S${pinnedScore}•${pinnedActives}a) · ${statusTxt}</span>
+        <span class="rec-sugg-head-right">
+          ${betterBtnHtml}
+          <button type="button" class="mini-btn rec-sugg-ctrl" id="btnRecCyclePinned" title="Próxima comp alternativa (Plano B)">⇄</button>
+          <button type="button" class="mini-btn rec-sugg-ctrl" id="btnRecUnpinComp" title="Voltar ao modo livre">✕</button>
+          ${undoBtnHtml}
+        </span>
+      </div>
+      ${missingIds.length ? `<div class="rec-sugg-grid">${chipsHtml}</div>` : `<div class="rec-sugg-complete"><span>✓ Plano A completo! (Score ${pinnedScore})</span></div>`}
+    `;
+
+    strip.querySelectorAll("[data-sugg-tid]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        toggleRecommenderHero(btn.dataset.suggTid, { fromSuggestion: true, chipEl: btn });
+      });
+    });
+    bindHeaderActions();
+    renderRecommenderCompactUI();
+    return;
+  }
+
   if (isInclude && r.ownedIds.length > r.teamSize) {
     const diff = r.ownedIds.length - r.teamSize;
     renderStatusMessage(
@@ -1850,20 +2215,11 @@ function renderRecommenderSuggestions() {
     return;
   }
 
-  if (!canAutoRunRecommender() && isStale && !isLoading) {
-    renderStatusMessage(
-      `Time ${r.teamSize} sem heróis marcados — marque o 1º em ＋ Heróis ou calcule`,
-      "has-blockers",
-      `<button type="button" class="mini-btn btn-gold" id="btnRecSuggManualCalc">🔍 Calcular</button>`
-    );
-    return;
-  }
-
   if (!isInclude && r.ownedIds.length >= TROOPS.length) {
     const bestPoolS = r.lastResult && r.lastResult.totalValid > 0 ? r.lastResult.bestS : -1;
     renderStatusMessage(
       bestPoolS >= 0
-        ? `✓ Melhor score possível (${bestPoolS})`
+        ? `✓ Score ${bestPoolS} (todos os heróis marcados)`
         : "✓ Time completo"
     );
     return;
@@ -1872,17 +2228,27 @@ function renderRecommenderSuggestions() {
   let data = getCurrentSuggestionData();
   const hasLocal = !!(r.localSuggestions && r.localSuggestions.eliteTotal > 0);
   const blockers = getActiveBlockers();
+  let isFallbackDisabled = false;
 
-  if (data && data.eliteTotal > 0 && data.items.length === 0 && (!isLoading || data.isLocalEstimate)) {
-    if (blockers.length) {
-      renderStatusMessage(
-        `⚠ Score ${data.bestS} travado — venda ou troque abaixo`,
-        "has-blockers"
-      );
-    } else {
-      renderStatusMessage(`✓ Você já está no melhor score possível (${data.bestS})`);
+  if (data && data.items.length === 0 && (!isLoading || data.isLocalEstimate)) {
+    if (!isInclude && r.ownedIds.length >= r.teamSize && data.eliteTotal === 0) {
+      const pBestS = typeof data.poolBestS === "number" ? data.poolBestS : (r.lastResult && r.lastResult.bestS >= 0 ? r.lastResult.bestS : 0);
+      renderStatusMessage(`✓ Score ${pBestS} (nenhuma compra única aumenta)`);
+      return;
     }
-    return;
+    if (data.eliteTotal > 0) {
+      if (blockers.length) {
+        renderStatusMessage(
+          `⚠ Score ${data.bestS} travado — venda ou troque abaixo`,
+          "has-blockers"
+        );
+      } else if (isInclude && r.ownedIds.length === r.teamSize) {
+        renderStatusMessage(`✓ Time completo (Score ${data.bestS} • sem ganho com 1 troca)`);
+      } else {
+        renderStatusMessage(`✓ Time completo (Score ${data.bestS})`);
+      }
+      return;
+    }
   }
 
   if (isInclude && r.ownedIds.length === r.teamSize) {
@@ -1895,10 +2261,15 @@ function renderRecommenderSuggestions() {
       return;
     }
     if (blockers.length) {
-      renderStatusMessage(
-        `⚠ Score ${blockers[0].oldS} travado — veja trocas abaixo`,
-        "has-blockers"
-      );
+      const b0 = blockers[0];
+      const msg = b0.newS > b0.oldS
+        ? `⚠ Score ${b0.oldS} → ${b0.newS} possível — veja troca abaixo`
+        : (b0.newA > b0.oldA
+            ? `⚠ +${b0.newA - b0.oldA} ativo(s) possível — veja troca abaixo`
+            : `⚠ Troca disponível abaixo`);
+      renderStatusMessage(msg, "has-blockers");
+    } else if (r.lastResult && r.lastResult.totalValid > 0) {
+      renderStatusMessage(`✓ Time completo (Score ${r.lastResult.bestS} • sem ganho com 1 troca)`);
     } else {
       renderStatusMessage("✓ Time completo");
     }
@@ -1907,17 +2278,18 @@ function renderRecommenderSuggestions() {
 
   if (isLoading && (!data || !data.items.length)) {
     const prev = r.lastDisplayedSuggestions;
-    const prevItems = prev && Array.isArray(prev.items)
-      ? prev.items.filter(item => !ownedSet.has(item.id))
-      : [];
+    const prevList = prev ? (prev.allItems || prev.items || []) : [];
+    const prevItems = prevList.filter(item => !ownedSet.has(item.id));
     if (prevItems.length > 0) {
-      data = { ...prev, items: prevItems };
+      data = { ...prev, items: prevItems, allItems: prevItems };
+      isFallbackDisabled = true; // BUG-08: nunca aceitar clique em fallback obsoleto!
     } else {
       strip.style.display = "block";
       strip.classList.add("is-loading");
       strip.classList.remove("is-stale");
+      const skelCount = r.compact ? 4 : 8;
       let skels = "";
-      for (let i = 0; i < maxChips; i++) {
+      for (let i = 0; i < skelCount; i++) {
         skels += `<div class="rec-sugg-skel" aria-hidden="true"></div>`;
       }
       const skelTitle = formatSuggestStripTitle(hasOwned, -1, false);
@@ -1943,59 +2315,76 @@ function renderRecommenderSuggestions() {
     return;
   }
 
-  const fullItems = data.items.slice(0, REC_SUGGEST_COUNT);
-  r.lastDisplayedSuggestions = {
-    bestS: data.bestS,
-    bestA: data.bestA,
-    eliteTotal: data.eliteTotal,
-    items: fullItems
-  };
-  const shown = fullItems.slice(0, maxChips);
+  const allItems = data.allItems || data.items;
+  if (!isFallbackDisabled) {
+    r.lastDisplayedSuggestions = {
+      bestM: typeof data.bestM === "number" ? data.bestM : 0,
+      bestS: data.bestS,
+      bestA: data.bestA,
+      eliteTotal: data.eliteTotal,
+      items: allItems,
+      allItems
+    };
+  }
+
+  // Q7: manter TODOS os candidatos ótimos acessíveis independente da %
+  const defaultCap = r.compact ? (r.suggestLimit === 8 ? 8 : 4) : REC_SUGGEST_COUNT;
+  const shown = r.showAllSuggestions ? allItems : allItems.slice(0, defaultCap);
 
   strip.style.display = "block";
   strip.classList.toggle("is-loading", isLoading && !hasLocal);
   strip.classList.toggle("is-stale", !isLoading && isStale && !hasLocal);
 
-  const distinctPcts = [...new Set(shown.map(it => it.pctLabel))];
-  const isAllTied = distinctPcts.length === 1 && shown.length > 1;
-  const titleText = formatSuggestStripTitle(hasOwned, data.eliteTotal, isAllTied);
+  // BUG-07: calcular rank e empate pela contagem REAL sobre TODOS os candidatos (allItems)
+  const distinctCounts = [...new Set(allItems.map(it => it.count))];
+  const isAllTied = distinctCounts.length === 1 && allItems.length > 1;
+  const isUpgradePool = !isInclude && r.ownedIds.length >= r.teamSize && typeof data.poolBestS === "number";
+  const baseTitle = isUpgradePool
+    ? `Upgrade S${data.poolBestS}→S${data.bestS} • ${fmt(data.eliteTotal)} comps`
+    : formatSuggestStripTitle(hasOwned, data.eliteTotal, isAllTied);
+  const blockerTag = blockers.length > 0 ? ` • ⚠` : "";
+  const titleText = `${baseTitle}${blockerTag}`;
   const eliteFmt = fmt(data.eliteTotal);
   const loadingIndicator = isLoading ? `<span class="rec-sugg-loading-dot" aria-label="Atualizando">↻</span>` : "";
 
+  const ownedIdxs = r.ownedIds.map(id => REC_TROOP_IDX[id]).filter(i => i !== undefined);
+  const curCounts = computeComboTraitCounts(ownedIdxs, computeRecommenderBonusVector());
+
   const chipsHtml = shown.map(item => {
     const t = TROOPS[item.idx];
-    const orig = TRAIT_MAP[t.origin];
-    const cls = TRAIT_MAP[t.cls];
-    const tier = isAllTied ? 0 : (distinctPcts.indexOf(item.pctLabel) + 1);
+    const tier = isAllTied ? 0 : (distinctCounts.indexOf(item.count) + 1);
     const rankClass = isAllTied
       ? " is-tied-all"
       : (tier === 1 ? " rank-1" : (tier === 2 ? " rank-2" : (tier === 3 ? " rank-3" : "")));
     const rankBadge = tier >= 1 && tier <= 3
       ? `<span class="rec-sugg-rank">#${tier}</span>`
       : "";
-    const missionClass = t.mission ? " is-mission" : "";
-    const missionSuffix = t.mission ? " • Bloqueada (Missão)" : "";
+    const isLocked = isTroopMissionLocked(t, unlockedSet);
+    const missionClass = isLocked ? " is-mission" : "";
+    const missionSuffix = isLocked ? " • Bloqueada (Missão)" : "";
+    const impact = item.impact || computeHeroImmediateImpact(item.idx, curCounts);
     const displayName = useTwoColCompact ? t.name : t.short;
-    const tooltip = `Presente em ${fmt(item.count)} de ${eliteFmt} comps prioritárias${missionSuffix}`;
+    const tooltip = `${impact.reasonText} • ${fmt(item.count)}/${eliteFmt} comps ótimas${missionSuffix}`;
     return `
-      <button type="button" class="rec-sugg-chip${rankClass}${missionClass}" data-sugg-tid="${t.id}" aria-label="${escapeHtml(t.name)} (${item.pctLabel}) — ${escapeHtml(tooltip)}">
+      <button type="button" class="rec-sugg-chip${rankClass}${missionClass}${isFallbackDisabled ? " is-stale-chip" : ""}" data-sugg-tid="${t.id}"${isFallbackDisabled ? " disabled" : ""} aria-label="${escapeHtml(t.name)} (${item.pctLabel}) — ${escapeHtml(tooltip)}">
         <span class="rec-sugg-top">
           <span class="rec-sugg-top-left">
             <span class="rec-sugg-ico" aria-hidden="true">${t.icon}</span>
             ${rankBadge}
           </span>
-          <span class="rec-sugg-pct">${t.mission ? "🔒 " : ""}${item.pctLabel}</span>
+          <span class="rec-sugg-pct">${isLocked ? "🔒 " : ""}${item.pctLabel}</span>
         </span>
         <span class="rec-sugg-bot">
           <span class="rec-sugg-name">${escapeHtml(displayName)}</span>
-          <span class="rec-sugg-traits" aria-hidden="true">${orig.icon}${cls.icon}</span>
+          <span class="rec-sugg-traits">${impact.reasonHtml}</span>
         </span>
       </button>
     `;
   }).join("");
 
-  const moreBtnHtml = (r.compact && fullItems.length > 4)
-    ? `<button type="button" class="rec-sugg-more-btn" id="btnRecToggleSuggestLimit">${r.suggestLimit === 4 ? `▾ Ver outros ${fullItems.length - 4} (Top ${fullItems.length})` : "▴ Mostrar só Top 4"}</button>`
+  const hasHidden = allItems.length > defaultCap;
+  const moreBtnHtml = hasHidden
+    ? `<button type="button" class="rec-sugg-more-btn" id="btnRecToggleSuggestAll">${r.showAllSuggestions ? `▴ Mostrar só Top ${defaultCap}` : `▾ Ver todos os ${allItems.length} candidatos`}</button>`
     : "";
 
   strip.innerHTML = `
@@ -2007,11 +2396,13 @@ function renderRecommenderSuggestions() {
     ${moreBtnHtml}
   `;
 
-  strip.querySelectorAll("[data-sugg-tid]").forEach(btn => {
-    btn.addEventListener("click", () => {
-      toggleRecommenderHero(btn.dataset.suggTid, { fromSuggestion: true, chipEl: btn });
+  if (!isFallbackDisabled) {
+    strip.querySelectorAll("[data-sugg-tid]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        toggleRecommenderHero(btn.dataset.suggTid, { fromSuggestion: true, chipEl: btn });
+      });
     });
-  });
+  }
 
   bindHeaderActions();
   renderRecommenderCompactUI();
@@ -2118,6 +2509,45 @@ function renderRecommenderControls() {
     }
   }
 
+  // Tropas de Missão desbloqueadas nesta partida (FEAT-07)
+  const missionsBox = document.getElementById("recMissionsBox");
+  if (missionsBox) {
+    const missionTroops = TROOPS.filter(t => t.mission);
+    const unlockedSet = getUnlockedMissionSet();
+    const allUnlocked = missionTroops.every(t => unlockedSet.has(t.id));
+    const chipsHtml = missionTroops.map(t => {
+      const isUnl = unlockedSet.has(t.id);
+      return `<button type="button" class="rec-mission-chip${isUnl ? " unlocked" : ""}" data-rec-mission="${t.id}" aria-pressed="${isUnl}" title="${escapeHtml(t.name)} (${isUnl ? "desbloqueada nesta partida" : "bloqueada"})">${isUnl ? "🔓" : "🔒"} ${t.icon} ${escapeHtml(t.short)}</button>`;
+    }).join("");
+    missionsBox.innerHTML = `
+      <div class="rec-missions-head">
+        <span class="rec-missions-title">🔓 Missões desta partida <span class="pill-s12">${unlockedSet.size}/${missionTroops.length}</span></span>
+        <button type="button" class="mini-btn" id="btnRecToggleAllMissions" style="min-height:28px;padding:3px 7px;font-size:11px;">${allUnlocked ? "Bloquear todas" : "Liberar todas"}</button>
+      </div>
+      <div class="rec-missions-grid">${chipsHtml}</div>
+    `;
+    missionsBox.querySelectorAll("[data-rec-mission]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const tid = btn.dataset.recMission;
+        const t = TROOP_MAP[tid];
+        if (!t) return;
+        pushRecommenderHistory(`Missão ${t.name}`);
+        const idx = state.recommender.unlockedMissionIds.indexOf(tid);
+        if (idx >= 0) state.recommender.unlockedMissionIds.splice(idx, 1);
+        else state.recommender.unlockedMissionIds.push(tid);
+        markRecommenderDirty({ preserveUndo: true, immediate: true });
+      });
+    });
+    const toggleAllBtn = document.getElementById("btnRecToggleAllMissions");
+    if (toggleAllBtn) {
+      toggleAllBtn.addEventListener("click", () => {
+        pushRecommenderHistory(allUnlocked ? "Bloquear missões" : "Liberar missões");
+        state.recommender.unlockedMissionIds = allUnlocked ? [] : missionTroops.map(t => t.id);
+        markRecommenderDirty({ preserveUndo: true, immediate: true });
+      });
+    }
+  }
+
   // Nota de ajuste automático do tamanho do time pelo Líder
   const sizeNote = document.getElementById("recSizeAutoNote");
   if (sizeNote) {
@@ -2135,9 +2565,10 @@ function renderRecommenderControls() {
         const applySzBtn = document.getElementById("btnRecApplySuggestedSize");
         if (applySzBtn) {
           applySzBtn.addEventListener("click", () => {
+            pushRecommenderHistory(`Tamanho ${suggestedSz}`);
             state.recommender.teamSize = suggestedSz;
             state.recommender.teamSizeManual = false;
-            markRecommenderDirty();
+            markRecommenderDirty({ preserveUndo: true });
           });
         }
       } else {
@@ -2199,7 +2630,9 @@ function renderRecommenderControls() {
     b.classList.toggle("active", b.dataset.recMode === r.mode);
   });
 
-  renderRecommenderHeroPicker();
+  if (!r.compact || r.compactShowHeroes) {
+    renderRecommenderHeroPicker();
+  }
 
   document.getElementById("recTraitCount").textContent = traitN;
   document.querySelectorAll("#recTraitMinBar .rec-seg-btn").forEach(b => {
@@ -2209,22 +2642,26 @@ function renderRecommenderControls() {
     b.classList.toggle("active", b.dataset.recLogic === r.traitLogic);
   });
 
-  const desiredSet = new Set(r.desiredTraits);
-  const chipsWrap = document.getElementById("recTraitChips");
-  chipsWrap.innerHTML = REC_ALL_TRAITS.map(t => {
-    const active = desiredSet.has(t.id);
-    return `<button type="button" class="chip${active ? " active" : ""}" data-rec-trait="${t.id}" aria-pressed="${active}">${t.icon} ${t.name}</button>`;
-  }).join("");
+  if (!r.compact || r.compactShowTraits) {
+    const desiredSet = new Set(r.desiredTraits);
+    const chipsWrap = document.getElementById("recTraitChips");
+    chipsWrap.innerHTML = REC_ALL_TRAITS.map(t => {
+      const active = desiredSet.has(t.id);
+      return `<button type="button" class="chip${active ? " active" : ""}" data-rec-trait="${t.id}" aria-pressed="${active}">${t.icon} ${t.name}</button>`;
+    }).join("");
 
-  chipsWrap.querySelectorAll("[data-rec-trait]").forEach(btn => {
-    btn.addEventListener("click", () => {
-      const tid = btn.dataset.recTrait;
-      const idx = state.recommender.desiredTraits.indexOf(tid);
-      if (idx >= 0) state.recommender.desiredTraits.splice(idx, 1);
-      else state.recommender.desiredTraits.push(tid);
-      markRecommenderDirty();
+    chipsWrap.querySelectorAll("[data-rec-trait]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const tid = btn.dataset.recTrait;
+        const trName = TRAIT_MAP[tid] ? TRAIT_MAP[tid].name : tid;
+        pushRecommenderHistory(`Filtro ${trName}`);
+        const idx = state.recommender.desiredTraits.indexOf(tid);
+        if (idx >= 0) state.recommender.desiredTraits.splice(idx, 1);
+        else state.recommender.desiredTraits.push(tid);
+        markRecommenderDirty({ preserveUndo: true });
+      });
     });
-  });
+  }
 
   renderRecommenderCompactUI();
 }
@@ -2246,6 +2683,11 @@ function renderRecommenderResults(opts = {}) {
 
   if (!opts.skipSuggestions && !recommenderTapTimer) {
     renderRecommenderSuggestions();
+  }
+
+  // Lazy rendering: no modo compacto com acordeão Comps fechado, pula reconstrução dos cards
+  if (r.compact && !r.compactShowComps) {
+    return;
   }
 
   const res = r.lastResult;
@@ -2335,11 +2777,16 @@ function renderRecommenderResults(opts = {}) {
     }
   }
 
+  const unlockedSet = getUnlockedMissionSet();
+  const pinnedKey = Array.isArray(r.pinnedCompIds) ? [...r.pinnedCompIds].sort().join(",") : "";
+
   listEl.innerHTML = slice.map((item, i) => {
     const rank = i + 1;
     const isTopTie = (item.m || 0) === (res.bestM || 0) && item.s === res.bestS && item.a === res.bestA;
     const missingCount = item.ids.reduce((acc, idx) => acc + (ownedSet.has(TROOPS[idx].id) ? 0 : 1), 0);
     const counts = computeComboTraitCounts(item.ids, bonusVec);
+    const itemKey = item.ids.map(idx => TROOPS[idx]?.id).filter(Boolean).sort().join(",");
+    const isPinned = Boolean(pinnedKey && itemKey === pinnedKey);
 
     const sortedHeroIds = [...item.ids].sort((aIdx, bIdx) => {
       const aOwned = ownedSet.has(TROOPS[aIdx].id) ? 1 : 0;
@@ -2352,15 +2799,16 @@ function renderRecommenderResults(opts = {}) {
       const t = TROOPS[idx];
       const has = ownedSet.has(t.id);
       const isBlk = has && blockerSet.has(t.id);
-      const isLockedMission = !has && t.mission;
-      const tagLabel = isBlk ? "💸 Vender" : (has ? "Tenho" : (t.mission ? "🔒 Missão" : "Falta"));
+      const isLockedMission = !has && isTroopMissionLocked(t, unlockedSet);
+      const tagLabel = isBlk ? "💸 Vender" : (has ? "Tenho" : (isLockedMission ? "🔒 Missão" : "Falta"));
       const pillState = isBlk ? "blocker" : (has ? "owned" : "missing");
+      const ariaLbl = has ? `Remover ${t.name}` : `Marcar ${t.name} como comprada`;
       return `
-        <span class="rec-hero-pill ${pillState}${isLockedMission ? " is-mission" : ""}">
+        <button type="button" class="rec-hero-pill ${pillState}${isLockedMission ? " is-mission" : ""}" data-rec-card-tid="${t.id}" aria-label="${escapeHtml(ariaLbl)}">
           <span aria-hidden="true">${t.icon}</span>
           <span>${escapeHtml(t.short)}</span>
           <span class="rec-hero-tag">${tagLabel}</span>
-        </span>
+        </button>
       `;
     }).join("");
 
@@ -2387,7 +2835,7 @@ function renderRecommenderResults(opts = {}) {
     }).join("");
 
     return `
-      <article class="rec-result-card${isTopTie ? " is-top-tie" : ""}">
+      <article class="rec-result-card${isTopTie ? " is-top-tie" : ""}${isPinned ? " is-pinned-comp" : ""}">
         <div class="rec-res-head">
           <div class="rec-rank-group">
             <span class="rec-rank-badge">#${rank}</span>
@@ -2400,12 +2848,28 @@ function renderRecommenderResults(opts = {}) {
         <div class="rec-heroes-grid">${heroesHtml}</div>
         <div class="rec-traits-row">${traitsHtml}</div>
         <div class="comp-actions">
-          <button type="button" class="btn btn-primary" data-rec-apply="${i}">⬡ Jogar no Tabuleiro</button>
-          <button type="button" class="btn" data-rec-copy="${i}" aria-label="Copiar combinação #${rank}">📋 Copiar</button>
+          <button type="button" class="btn rec-pin-btn${isPinned ? " is-pinned" : ""}" data-rec-pin="${i}" aria-pressed="${isPinned}">📌 ${isPinned ? "Fixada" : "Fixar"}</button>
+          <button type="button" class="btn btn-primary" data-rec-apply="${i}">⬡ Tabuleiro</button>
+          <button type="button" class="btn" data-rec-copy="${i}" aria-label="Copiar combinação #${rank}">📋</button>
         </div>
       </article>
     `;
   }).join("");
+
+  listEl.querySelectorAll("[data-rec-card-tid]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const tid = btn.dataset.recCardTid;
+      toggleRecommenderHero(tid, { fromSuggestion: false, fromCompactOwned: ownedSet.has(tid) });
+    });
+  });
+
+  listEl.querySelectorAll("[data-rec-pin]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.recPin);
+      const item = res.top[idx];
+      if (item) pinRecommenderComp(item.ids);
+    });
+  });
 
   listEl.querySelectorAll("[data-rec-apply]").forEach(btn => {
     btn.addEventListener("click", () => {
@@ -2445,6 +2909,7 @@ function normalizeHeroQuery(str) {
 function renderRecommenderHeroPicker() {
   const r = state.recommender;
   const ownedSet = new Set(r.ownedIds);
+  const unlockedSet = getUnlockedMissionSet();
   const blockerSet = new Set(getActiveBlockers().map(b => b.hero.id));
 
   document.querySelectorAll("#recHeroViewBar .rec-seg-btn").forEach(b => {
@@ -2475,12 +2940,30 @@ function renderRecommenderHeroPicker() {
       });
     }
 
+    const classFilterWrap = document.getElementById("recHeroClassFilters");
+    if (classFilterWrap) {
+      const classChips = [
+        { id: "all", label: "Classes" },
+        ...CLASSES.map(c => ({ id: c.id, label: `${c.icon} ${c.name}` }))
+      ];
+      classFilterWrap.innerHTML = classChips.map(ch =>
+        `<button type="button" class="chip${r.heroClassFilter === ch.id ? " active" : ""}" data-rec-hcf="${ch.id}">${ch.label}</button>`
+      ).join("");
+      classFilterWrap.querySelectorAll("[data-rec-hcf]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          state.recommender.heroClassFilter = btn.dataset.recHcf;
+          renderRecommenderHeroPicker();
+        });
+      });
+    }
+
     const q = normalizeHeroQuery(r.heroSearch);
     const quickGrid = document.getElementById("recHeroQuickGrid");
     if (quickGrid) {
       const filtered = TROOPS
         .filter(t => {
           if (r.heroOriginFilter !== "all" && t.origin !== r.heroOriginFilter) return false;
+          if (r.heroClassFilter !== "all" && t.cls !== r.heroClassFilter) return false;
           if (!q) return true;
           const origName = normalizeHeroQuery(TRAIT_MAP[t.origin]?.name);
           const clsName = normalizeHeroQuery(TRAIT_MAP[t.cls]?.name);
@@ -2497,7 +2980,8 @@ function renderRecommenderHeroPicker() {
         quickGrid.innerHTML = filtered.map(t => {
           const isOwned = ownedSet.has(t.id);
           const isBlk = isOwned && blockerSet.has(t.id);
-          const mark = isBlk ? "⚠" : (isOwned ? "✓" : (t.mission ? "🔒" : ""));
+          const isLocked = isTroopMissionLocked(t, unlockedSet);
+          const mark = isBlk ? "⚠" : (isOwned ? "✓" : (isLocked ? "🔒" : ""));
           return `
             <button type="button" class="rec-qhero-btn${isOwned ? " rec-owned" : ""}${isBlk ? " is-blocker" : ""}" data-rec-tid="${t.id}" aria-pressed="${isOwned}" aria-label="${escapeHtml(t.name)}${isOwned ? " (marcado)" : ""}">
               <span class="rec-qhero-ico" aria-hidden="true">${t.icon}</span>
@@ -2508,7 +2992,7 @@ function renderRecommenderHeroPicker() {
         }).join("");
         quickGrid.querySelectorAll("[data-rec-tid]").forEach(btn => {
           btn.addEventListener("click", () => {
-            toggleRecommenderHero(btn.dataset.recTid, { fromSuggestion: false });
+            toggleRecommenderHero(btn.dataset.recTid, { fromSuggestion: false, fromHeroCard: true });
           });
         });
       }
@@ -2531,9 +3015,10 @@ function renderRecommenderHeroPicker() {
       } else {
         const isOwned = ownedSet.has(troop.id);
         const isBlocker = isOwned && blockerSet.has(troop.id);
+        const isLocked = isTroopMissionLocked(troop, unlockedSet);
         gridHtml += `
-          <button type="button" class="mx-cell filled${isOwned ? " rec-owned" : ""}${isBlocker ? " is-blocker" : ""}" data-rec-tid="${troop.id}" aria-pressed="${isOwned}" aria-label="${escapeHtml(troop.name)}${troop.mission ? " (Missão)" : ""}${isBlocker ? " — atrapalhando melhor score" : ""}">
-            ${troop.mission ? `<span class="mx-mission-badge" aria-hidden="true">🔒</span>` : ""}
+          <button type="button" class="mx-cell filled${isOwned ? " rec-owned" : ""}${isBlocker ? " is-blocker" : ""}" data-rec-tid="${troop.id}" aria-pressed="${isOwned}" aria-label="${escapeHtml(troop.name)}${isLocked ? " (Missão)" : ""}${isBlocker ? " — atrapalhando melhor score" : ""}">
+            ${isLocked ? `<span class="mx-mission-badge" aria-hidden="true">🔒</span>` : ""}
             <span class="mx-unit-ico" aria-hidden="true">${troop.icon}</span>
             <span class="mx-unit-name">${troop.short}</span>
           </button>
@@ -2545,7 +3030,7 @@ function renderRecommenderHeroPicker() {
 
   heroGrid.querySelectorAll("[data-rec-tid]").forEach(cell => {
     cell.addEventListener("click", () => {
-      toggleRecommenderHero(cell.dataset.recTid, { fromSuggestion: false });
+      toggleRecommenderHero(cell.dataset.recTid, { fromSuggestion: false, fromHeroCard: true });
     });
   });
 }
@@ -2554,8 +3039,6 @@ export function renderRecommender() {
   syncRecommenderCompactShell();
   renderRecommenderControls();
   renderRecommenderResults();
-  renderRecommenderSuggestions();
-  renderRecommenderCompactUI();
   updateUndoBtn();
 }
 
@@ -2573,6 +3056,18 @@ export function initRecommenderEvents() {
   });
   document.getElementById("btnRecCompactUndo").addEventListener("click", undoRecommender);
   document.getElementById("btnRecCompactSearch").addEventListener("click", () => runRecommenderSearch({ auto: false }));
+  const btnCompactNew = document.getElementById("btnRecCompactNewMatch");
+  if (btnCompactNew) btnCompactNew.addEventListener("click", resetRecommenderMatch);
+  const btnNew = document.getElementById("btnRecNewMatch");
+  if (btnNew) btnNew.addEventListener("click", resetRecommenderMatch);
+  const btnCloseHeroes = document.getElementById("btnRecCloseHeroes");
+  if (btnCloseHeroes) {
+    btnCloseHeroes.addEventListener("click", () => {
+      state.recommender.compactShowHeroes = false;
+      syncRecommenderCompactShell();
+      renderRecommenderCompactUI();
+    });
+  }
   document.getElementById("btnRecCompactNav").addEventListener("click", (e) => {
     e.stopPropagation();
     toggleRecommenderCompactNav();
@@ -2601,6 +3096,7 @@ export function initRecommenderEvents() {
       r.compactShowTraits = false;
     }
     syncRecommenderCompactShell();
+    if (next) renderRecommenderHeroPicker();
     renderRecommenderCompactUI();
     if (next) scrollTargetIntoView(document.getElementById("recHeroCard"));
   });
@@ -2628,6 +3124,7 @@ export function initRecommenderEvents() {
       r.compactShowTraits = false;
     }
     syncRecommenderCompactShell();
+    if (next) renderRecommenderResults({ skipSuggestions: true });
     renderRecommenderCompactUI();
     if (next) scrollTargetIntoView(document.querySelector("#tab-recommender .rec-results-col"));
   });
@@ -2637,6 +3134,7 @@ export function initRecommenderEvents() {
     btnToggleTraits.addEventListener("click", () => {
       state.recommender.compactShowTraits = !state.recommender.compactShowTraits;
       syncRecommenderCompactShell();
+      if (state.recommender.compactShowTraits) renderRecommenderControls();
       renderRecommenderCompactUI();
     });
   }
