@@ -56,6 +56,8 @@ export function undo() {
   showToast("Ação desfeita.");
 }
 
+let builderRendered = false;
+
 export function switchTab(tabName) {
   state.activeTab = tabName;
   const shell = document.querySelector(".app-shell");
@@ -75,21 +77,29 @@ export function switchTab(tabName) {
   }
   syncRecommenderCompactShell();
   updateUndoBtn();
+  if (tabName === "builder" && !builderRendered) {
+    builderRendered = true;
+    renderCatalogFilters();
+    renderAll();
+  }
   if (tabName === "matrix") renderMatrix();
   if (tabName === "recommender") {
     renderRecommender();
     if (!state.recommender.hasSearched && !state.recommender.isSearching) {
-      runRecommenderSearch();
+      runRecommenderSearch({ auto: true });
     }
   }
 }
 
 export function renderAll() {
-  renderMatchSetup();
-  renderSynergies();
-  renderBoard();
-  renderContextBars();
-  renderCatalog();
+  if (state.activeTab === "builder" || builderRendered) {
+    builderRendered = true;
+    renderMatchSetup();
+    renderSynergies();
+    renderBoard();
+    renderContextBars();
+    renderCatalog();
+  }
   if (state.activeTab === "matrix") renderMatrix();
   updateUndoBtn();
 }
@@ -140,6 +150,5 @@ if (state.modifierId === "trait_dummy" && !state.recommender.dummyEnabled) {
   state.recommender.dummyEnabled = true;
 }
 initRecommenderEvents();
-renderCatalogFilters();
-renderAll();
+updateUndoBtn();
 switchTab("recommender");

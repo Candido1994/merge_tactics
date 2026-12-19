@@ -21,7 +21,7 @@ export function isCompactViewport() {
 
 export const state = {
   activeTab: "recommender",
-  rulerId: "rei_barbaro",
+  rulerId: "dragao_elixir",
   modifierId: null,
   board: {},             // key "r-c" -> { id, stars, equip }
   history: [],
@@ -34,7 +34,7 @@ export const state = {
   pickerFilter: "all",
   pickerSearch: "",
   recommender: {
-    teamSize: 6,
+    teamSize: 7,
     teamSizeManual: false,
     mode: "include",      // "include" | "pool"
     ownedIds: [],
@@ -42,19 +42,21 @@ export const state = {
     traitMin: 2,          // 2 | 4
     traitLogic: "AND",    // "AND" | "OR"
     emblemTraits: [],     // array de traitIds extras (ex: ["cla", "guerreiro"])
+    unlockedMissionIds: [], // tropas com mission: true liberadas nesta partida
+    pinnedCompIds: null,  // string[] | null — comp-alvo fixada (Plano A)
+    lastUpdatedAt: null,  // epoch ms da última alteração salva
+    isStaleSession: false,
     dummyEnabled: false,
     dummyOrigin: "cla",
     dummyClass: "guerreiro",
     hasSearched: false,
     isSearching: false,
-    isSuggSearching: false,
     stale: false,
-    suggStale: false,
     visibleCount: 20,
     lastResult: null,
-    suggResult: null,
     localSuggestions: null,
     lastDisplayedSuggestions: null,
+    showAllSuggestions: false,
     undoStack: [],
     compact: false,
     compactOverride: null,
@@ -66,6 +68,7 @@ export const state = {
     heroPickerView: "list", // "list" | "matrix"
     heroSearch: "",
     heroOriginFilter: "all",
+    heroClassFilter: "all",
     showAllBlockers: false
   }
 };
@@ -147,6 +150,15 @@ export function loadRecommenderStorage() {
         if (Array.isArray(p.emblemTraits)) {
           rec.emblemTraits = p.emblemTraits.filter(id => TRAIT_MAP[id]);
         }
+        if (Array.isArray(p.unlockedMissionIds)) {
+          rec.unlockedMissionIds = [...new Set(p.unlockedMissionIds.filter(id => TROOP_MAP[id] && TROOP_MAP[id].mission))];
+        }
+        if (Array.isArray(p.pinnedCompIds)) {
+          const validPinned = [...new Set(p.pinnedCompIds.map(id => id === "goblin_gigante" ? "goblin_demolidor" : id).filter(id => TROOP_MAP[id]))];
+          rec.pinnedCompIds = validPinned.length > 0 ? validPinned : null;
+        } else if (p.pinnedCompIds === null) {
+          rec.pinnedCompIds = null;
+        }
         if (typeof p.dummyEnabled === "boolean") rec.dummyEnabled = p.dummyEnabled;
         if (p.dummyOrigin && ORIGINS.some(o => o.id === p.dummyOrigin)) rec.dummyOrigin = p.dummyOrigin;
         if (p.dummyClass && CLASSES.some(c => c.id === p.dummyClass)) rec.dummyClass = p.dummyClass;
@@ -160,17 +172,37 @@ export function loadRecommenderStorage() {
         if (p.traitLogic === "AND" || p.traitLogic === "OR") rec.traitLogic = p.traitLogic;
         if (p.suggestLimit === 4 || p.suggestLimit === 8) rec.suggestLimit = p.suggestLimit;
         if (p.heroPickerView === "list" || p.heroPickerView === "matrix") rec.heroPickerView = p.heroPickerView;
+        if (typeof p.compactOverride === "boolean" || p.compactOverride === null) rec.compactOverride = p.compactOverride;
+        if (typeof p.lastUpdatedAt === "number" && Number.isFinite(p.lastUpdatedAt)) rec.lastUpdatedAt = p.lastUpdatedAt;
       }
     }
   } catch (_) {}
 
-  state.recommender.compact = isCompactViewport();
-  state.recommender.compactOverride = null;
+  const rec = state.recommender;
+  rec.compact = rec.compactOverride !== null ? rec.compactOverride : isCompactViewport();
+  const hasActiveMatch = Boolean(
+    rec.ownedIds.length ||
+    rec.emblemTraits.length ||
+    rec.dummyEnabled ||
+    rec.desiredTraits.length ||
+    rec.unlockedMissionIds.length ||
+    rec.pinnedCompIds ||
+    state.modifierId
+  );
+  rec.isStaleSession = Boolean(
+    rec.lastUpdatedAt &&
+    (Date.now() - rec.lastUpdatedAt > 30 * 60 * 1000) &&
+    hasActiveMatch
+  );
 }
 
-export function saveRecommenderStorage() {
+export function saveRecommenderStorage(opts = {}) {
   try {
     const r = state.recommender;
+    if (opts.touchTimestamp !== false) {
+      r.lastUpdatedAt = Date.now();
+      r.isStaleSession = false;
+    }
     const payload = {
       teamSize: r.teamSize,
       teamSizeManual: r.teamSizeManual,
@@ -180,11 +212,15 @@ export function saveRecommenderStorage() {
       traitMin: r.traitMin,
       traitLogic: r.traitLogic,
       emblemTraits: r.emblemTraits,
+      unlockedMissionIds: r.unlockedMissionIds,
+      pinnedCompIds: r.pinnedCompIds,
       dummyEnabled: r.dummyEnabled,
       dummyOrigin: r.dummyOrigin,
       dummyClass: r.dummyClass,
       suggestLimit: r.suggestLimit,
-      heroPickerView: r.heroPickerView
+      heroPickerView: r.heroPickerView,
+      compactOverride: r.compactOverride,
+      lastUpdatedAt: r.lastUpdatedAt
     };
     localStorage.setItem(STORAGE_KEY_RECOMMENDER, JSON.stringify(payload));
   } catch (_) {}
